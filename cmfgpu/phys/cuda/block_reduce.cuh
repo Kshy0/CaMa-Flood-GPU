@@ -91,14 +91,7 @@ __device__ __forceinline__ void cmf_block_atomic_max(
         total = max(
             total, cmf_shfl_down_max(total, active_mask, lane, offset));
     }
-    // Skip the atomic when this block cannot raise the maximum. ``destination``
-    // is written by other blocks during this kernel, so read it with a
-    // coherent (volatile) load rather than the read-only __ldg path; a stale
-    // value can only be lower, which merely issues an unneeded atomic.
-    if (lane == 0 && total > 0
-        && total > *reinterpret_cast<volatile int*>(destination)) {
-        atomicMax(destination, total);
-    }
+    if (lane == 0 && total > 0) atomicMax(destination, total);
 }
 
 #endif  // CMFGPU_BLOCK_REDUCE_CUH
