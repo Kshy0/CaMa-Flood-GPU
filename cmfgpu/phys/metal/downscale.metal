@@ -126,7 +126,10 @@
     float perm_depth = *args.permanent_water_depth;
     long perm_idx = batched_pixel_is_permanent_water ? (long)i : p;
     if (perm_depth > 0.0f && args.pixel_is_permanent_water_ptr[perm_idx] != 0) {
-        args.pixel_flood_depth_ptr[i] = max(perm_depth, args.pixel_flood_depth_ptr[i]);
+        float cur = args.pixel_flood_depth_ptr[i];
+        if (cur < perm_depth) {
+            args.pixel_flood_depth_ptr[i] = perm_depth;
+        }
     }
 
 // HYDROFORGE METAL KERNEL BODY: compute_downscale_flood_duration

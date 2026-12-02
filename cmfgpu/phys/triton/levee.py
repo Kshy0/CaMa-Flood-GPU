@@ -21,7 +21,8 @@ DISABLED_BIFURCATION_ELEVATION = tl.constexpr(
 
 @triton.jit
 def levee_stage_inline(
-    flood_depth_row_ptr,
+    flood_depth_col_ptr,
+    flood_depth_level_stride,
     mask,
     river_storage_hp,
     flood_storage_hp,
@@ -74,7 +75,10 @@ def levee_stage_inline(
         s_curr = river_max_storage
         dhgt_pre = zero
         for i in tl.static_range(num_flood_levels):
-            depth_val = tl.load(flood_depth_row_ptr + i, mask=search_mask, other=0.0)
+            depth_val = tl.load(
+                flood_depth_col_ptr + i * flood_depth_level_stride,
+                mask=search_mask, other=0.0,
+            )
             dhgt_seg = depth_val - dhgt_pre
             dwth_mid = dwth_pre + 0.5 * dwth_inc
             s_next = s_curr + river_length * dwth_mid * dhgt_seg
@@ -192,8 +196,7 @@ def compute_levee_stage_kernel(
     river_depth_ptr,
     flood_depth_ptr,
     protected_depth_ptr,
-    river_height_ptr,
-    flood_depth_table_ptr,
+    flood_depth_table_soa_ptr,
     catchment_area_ptr,
     river_width_ptr,
     river_length_ptr,
@@ -206,50 +209,59 @@ def compute_levee_stage_kernel(
     BLOCK_SIZE: tl.constexpr,
     num_catchments: tl.constexpr,
 ):
-    _ = num_catchments
     pid = tl.program_id(0)
     levee_offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = levee_offs < num_levees
     levee_catchment_idx = tl.load(levee_catchment_idx_ptr + levee_offs, mask=mask, other=0)
 
-    river_length = tl.load(river_length_ptr + levee_catchment_idx, mask=mask, other=1.0)
-    river_width = tl.load(river_width_ptr + levee_catchment_idx, mask=mask, other=1.0)
-    river_height = tl.load(river_height_ptr + levee_catchment_idx, mask=mask, other=0.0)
-    catchment_area = tl.load(catchment_area_ptr + levee_catchment_idx, mask=mask, other=0.0)
-    levee_crown_height = tl.load(levee_crown_height_ptr + levee_offs, mask=mask, other=0.0)
-    levee_fraction = tl.load(levee_fraction_ptr + levee_offs, mask=mask, other=0.0)
-    levee_base_height = tl.load(levee_base_height_ptr + levee_offs, mask=mask, other=0.0)
+    river_storage_hp = tl.load(river_storage_ptr + levee_catchment_idx, mask=mask, other=0.0)
+    flood_storage_hp = tl.load(flood_storage_ptr + levee_catchment_idx, mask=mask, other=0.0)
+    river_max_storage = tl.load(levee_river_max_storage_ptr + levee_offs, mask=mask, other=0.0)
+    levee_base_storage = tl.load(levee_base_storage_ptr + levee_offs, mask=mask, other=0.0)
 
-    river_max_storage = river_length * river_width * river_height
+    total_storage = hm.to_compute(river_storage_hp + flood_storage_hp, river_max_storage)
+    active = mask & (total_storage > river_max_storage) & ~(total_storage < levee_base_storage)
+
+    if tl.sum(active.to(tl.int32), 0) == 0:
+        tl.store(protected_storage_ptr + levee_catchment_idx, 0.0, mask=mask)
+        tl.store(protected_depth_ptr + levee_catchment_idx, 0.0, mask=mask)
+        return
+
+    river_length = tl.load(river_length_ptr + levee_catchment_idx, mask=active, other=1.0)
+    river_width = tl.load(river_width_ptr + levee_catchment_idx, mask=active, other=1.0)
+    catchment_area = tl.load(catchment_area_ptr + levee_catchment_idx, mask=active, other=0.0)
+    levee_crown_height = tl.load(levee_crown_height_ptr + levee_offs, mask=active, other=0.0)
+    levee_fraction = tl.load(levee_fraction_ptr + levee_offs, mask=active, other=0.0)
+    levee_base_height = tl.load(levee_base_height_ptr + levee_offs, mask=active, other=0.0)
+
     dwth_inc = hm.divide(hm.divide(catchment_area, river_length), num_flood_levels)
     levee_distance = levee_fraction * hm.divide(catchment_area, river_length)
     ilev = hm.to_index(levee_fraction * num_flood_levels)
 
-    river_max_storage = tl.load(levee_river_max_storage_ptr + levee_offs, mask=mask, other=0.0)
-    levee_base_storage = tl.load(levee_base_storage_ptr + levee_offs, mask=mask, other=0.0)
-    s_top = tl.load(levee_top_storage_ptr + levee_offs, mask=mask, other=0.0)
-    levee_fill_storage = tl.load(levee_fill_storage_ptr + levee_offs, mask=mask, other=0.0)
-    top_ilev = tl.load(levee_layer_top_storage_ptr + levee_offs, mask=mask, other=0.0)
+    s_top = tl.load(levee_top_storage_ptr + levee_offs, mask=active, other=0.0)
+    levee_fill_storage = tl.load(levee_fill_storage_ptr + levee_offs, mask=active, other=0.0)
+    top_ilev = tl.load(levee_layer_top_storage_ptr + levee_offs, mask=active, other=0.0)
     r_sto, f_sto, p_sto, r_dph, f_dph, p_dph, f_frc = levee_stage_inline(
-        flood_depth_table_ptr + levee_catchment_idx * num_flood_levels,
-        mask,
-        tl.load(river_storage_ptr + levee_catchment_idx, mask=mask, other=0.0),
-        tl.load(flood_storage_ptr + levee_catchment_idx, mask=mask, other=0.0),
-        tl.load(river_depth_ptr + levee_catchment_idx, mask=mask, other=0.0),
-        tl.load(flood_depth_ptr + levee_catchment_idx, mask=mask, other=0.0),
-        tl.load(flood_fraction_ptr + levee_catchment_idx, mask=mask, other=0.0),
+        flood_depth_table_soa_ptr + levee_catchment_idx,
+        num_catchments,
+        active,
+        river_storage_hp,
+        flood_storage_hp,
+        tl.load(river_depth_ptr + levee_catchment_idx, mask=active, other=0.0),
+        tl.load(flood_depth_ptr + levee_catchment_idx, mask=active, other=0.0),
+        tl.load(flood_fraction_ptr + levee_catchment_idx, mask=active, other=0.0),
         river_length, river_width, river_max_storage, dwth_inc, levee_distance, ilev,
         levee_crown_height, levee_fraction, levee_base_height,
         levee_base_storage, s_top, levee_fill_storage, top_ilev, num_flood_levels,
     )
 
-    tl.store(river_storage_ptr + levee_catchment_idx, r_sto, mask=mask)
-    tl.store(flood_storage_ptr + levee_catchment_idx, f_sto, mask=mask)
+    tl.store(river_storage_ptr + levee_catchment_idx, r_sto, mask=active)
+    tl.store(flood_storage_ptr + levee_catchment_idx, f_sto, mask=active)
     tl.store(protected_storage_ptr + levee_catchment_idx, p_sto, mask=mask)
-    tl.store(river_depth_ptr + levee_catchment_idx, r_dph, mask=mask)
-    tl.store(flood_depth_ptr + levee_catchment_idx, f_dph, mask=mask)
+    tl.store(river_depth_ptr + levee_catchment_idx, r_dph, mask=active)
+    tl.store(flood_depth_ptr + levee_catchment_idx, f_dph, mask=active)
     tl.store(protected_depth_ptr + levee_catchment_idx, p_dph, mask=mask)
-    tl.store(flood_fraction_ptr + levee_catchment_idx, f_frc, mask=mask)
+    tl.store(flood_fraction_ptr + levee_catchment_idx, f_frc, mask=active)
 
 
 @triton.jit
@@ -266,8 +278,7 @@ def compute_levee_stage_log_kernel(
     river_depth_ptr,
     flood_depth_ptr,
     protected_depth_ptr,
-    river_height_ptr,
-    flood_depth_table_ptr,
+    flood_depth_table_soa_ptr,
     catchment_area_ptr,
     river_width_ptr,
     river_length_ptr,
@@ -282,6 +293,7 @@ def compute_levee_stage_log_kernel(
     total_stage_error_sum_ptr,
     current_step_ptr,
     num_levees: tl.constexpr,
+    num_catchments: tl.constexpr,
     num_flood_levels: tl.constexpr,
     BLOCK_SIZE: tl.constexpr = 128,
 ):
@@ -291,57 +303,106 @@ def compute_levee_stage_log_kernel(
     current_step = tl.load(current_step_ptr)
     levee_catchment_idx = tl.load(levee_catchment_idx_ptr + levee_offs, mask=mask, other=0)
 
-    river_length = tl.load(river_length_ptr + levee_catchment_idx, mask=mask, other=1.0)
-    river_width = tl.load(river_width_ptr + levee_catchment_idx, mask=mask, other=1.0)
-    river_height = tl.load(river_height_ptr + levee_catchment_idx, mask=mask, other=0.0)
-    catchment_area = tl.load(catchment_area_ptr + levee_catchment_idx, mask=mask, other=0.0)
-    levee_crown_height = tl.load(levee_crown_height_ptr + levee_offs, mask=mask, other=0.0)
-    levee_fraction = tl.load(levee_fraction_ptr + levee_offs, mask=mask, other=0.0)
-    levee_base_height = tl.load(levee_base_height_ptr + levee_offs, mask=mask, other=0.0)
-
-    river_max_storage = river_length * river_width * river_height
-    dwth_inc = hm.divide(hm.divide(catchment_area, river_length), num_flood_levels)
-    levee_distance = levee_fraction * hm.divide(catchment_area, river_length)
-    ilev = hm.to_index(levee_fraction * num_flood_levels)
-
     river_storage_hp = tl.load(river_storage_ptr + levee_catchment_idx, mask=mask, other=0.0)
     flood_storage_hp = tl.load(flood_storage_ptr + levee_catchment_idx, mask=mask, other=0.0)
     river_max_storage = tl.load(levee_river_max_storage_ptr + levee_offs, mask=mask, other=0.0)
     levee_base_storage = tl.load(levee_base_storage_ptr + levee_offs, mask=mask, other=0.0)
-    s_top = tl.load(levee_top_storage_ptr + levee_offs, mask=mask, other=0.0)
-    levee_fill_storage = tl.load(levee_fill_storage_ptr + levee_offs, mask=mask, other=0.0)
-    top_ilev = tl.load(levee_layer_top_storage_ptr + levee_offs, mask=mask, other=0.0)
+    catchment_area = tl.load(catchment_area_ptr + levee_catchment_idx, mask=mask, other=0.0)
+
+    total_storage_pre_hp = river_storage_hp + flood_storage_hp
+    total_storage = hm.to_compute(total_storage_pre_hp, river_max_storage)
+    active = mask & (total_storage > river_max_storage) & ~(total_storage < levee_base_storage)
+
+    if tl.sum(active.to(tl.int32), 0) == 0:
+        f_frc = tl.load(flood_fraction_ptr + levee_catchment_idx, mask=mask, other=0.0)
+        tl.store(protected_storage_ptr + levee_catchment_idx, 0.0, mask=mask)
+        tl.store(protected_depth_ptr + levee_catchment_idx, 0.0, mask=mask)
+        sum_dtype = total_storage_stage_sum_ptr.dtype.element_ty
+        col8 = tl.arange(0, 8)
+        c2d = col8[None, :]
+        v0 = tl.where(mask, total_storage_pre_hp.to(sum_dtype) * 1e-9, 0.0)
+        v1 = tl.where(mask, river_storage_hp.to(sum_dtype) * 1e-9, 0.0)
+        v2 = tl.where(mask, flood_storage_hp.to(sum_dtype) * 1e-9, 0.0)
+        v3 = tl.where(mask, (f_frc * catchment_area).to(sum_dtype) * 1e-9, 0.0)
+        mat = tl.where(c2d == 0, v0[:, None], tl.where(c2d == 1, v1[:, None], tl.where(c2d == 2, v2[:, None], tl.where(c2d == 3, v3[:, None], 0.0))))
+        sums = tl.sum(mat, axis=0)
+        ptrs = tl.where(
+            col8 == 0, total_storage_stage_sum_ptr + current_step,
+            tl.where(
+                col8 == 1, river_storage_sum_ptr + current_step,
+                tl.where(col8 == 2, flood_storage_sum_ptr + current_step, flood_area_sum_ptr + current_step),
+            ),
+        )
+        tl.atomic_add(ptrs, sums, mask=(col8 < 4) & (sums != 0.0), sem="relaxed")
+        return
+
+    river_length = tl.load(river_length_ptr + levee_catchment_idx, mask=active, other=1.0)
+    river_width = tl.load(river_width_ptr + levee_catchment_idx, mask=active, other=1.0)
+    levee_crown_height = tl.load(levee_crown_height_ptr + levee_offs, mask=active, other=0.0)
+    levee_fraction = tl.load(levee_fraction_ptr + levee_offs, mask=active, other=0.0)
+    levee_base_height = tl.load(levee_base_height_ptr + levee_offs, mask=active, other=0.0)
+
+    dwth_inc = hm.divide(hm.divide(catchment_area, river_length), num_flood_levels)
+    levee_distance = levee_fraction * hm.divide(catchment_area, river_length)
+    ilev = hm.to_index(levee_fraction * num_flood_levels)
+
+    s_top = tl.load(levee_top_storage_ptr + levee_offs, mask=active, other=0.0)
+    levee_fill_storage = tl.load(levee_fill_storage_ptr + levee_offs, mask=active, other=0.0)
+    top_ilev = tl.load(levee_layer_top_storage_ptr + levee_offs, mask=active, other=0.0)
     r_sto, f_sto, p_sto, r_dph, f_dph, p_dph, f_frc = levee_stage_inline(
-        flood_depth_table_ptr + levee_catchment_idx * num_flood_levels,
-        mask,
+        flood_depth_table_soa_ptr + levee_catchment_idx,
+        num_catchments,
+        active,
         river_storage_hp,
         flood_storage_hp,
-        tl.load(river_depth_ptr + levee_catchment_idx, mask=mask, other=0.0),
-        tl.load(flood_depth_ptr + levee_catchment_idx, mask=mask, other=0.0),
+        tl.load(river_depth_ptr + levee_catchment_idx, mask=active, other=0.0),
+        tl.load(flood_depth_ptr + levee_catchment_idx, mask=active, other=0.0),
         tl.load(flood_fraction_ptr + levee_catchment_idx, mask=mask, other=0.0),
         river_length, river_width, river_max_storage, dwth_inc, levee_distance, ilev,
         levee_crown_height, levee_fraction, levee_base_height,
         levee_base_storage, s_top, levee_fill_storage, top_ilev, num_flood_levels,
     )
 
-    # Log variables
+    # Log variables (single 2D reduction + parallel warp-lane atomic_add)
     total_storage_stage_new = r_sto + f_sto + p_sto
-    tl.atomic_add(total_storage_stage_sum_ptr + current_step, tl.sum(total_storage_stage_new) * 1e-9)
-    tl.atomic_add(river_storage_sum_ptr + current_step, tl.sum(r_sto) * 1e-9)
-    tl.atomic_add(flood_storage_sum_ptr + current_step, tl.sum(f_sto) * 1e-9)
-    tl.atomic_add(flood_area_sum_ptr + current_step, tl.sum(f_frc * catchment_area) * 1e-9)
-    tl.atomic_add(
-        total_stage_error_sum_ptr + current_step,
-        tl.sum(total_storage_stage_new - (river_storage_hp + flood_storage_hp)) * 1e-9,
+    sum_dtype = total_storage_stage_sum_ptr.dtype.element_ty
+    col8 = tl.arange(0, 8)
+    c2d = col8[None, :]
+    v0 = tl.where(mask, total_storage_stage_new.to(sum_dtype) * 1e-9, 0.0)
+    v1 = tl.where(mask, r_sto.to(sum_dtype) * 1e-9, 0.0)
+    v2 = tl.where(mask, f_sto.to(sum_dtype) * 1e-9, 0.0)
+    v3 = tl.where(mask, (f_frc * catchment_area).to(sum_dtype) * 1e-9, 0.0)
+    v4 = tl.where(mask, (total_storage_stage_new - total_storage_pre_hp).to(sum_dtype) * 1e-9, 0.0)
+    mat = tl.where(
+        c2d == 0, v0[:, None],
+        tl.where(
+            c2d == 1, v1[:, None],
+            tl.where(
+                c2d == 2, v2[:, None],
+                tl.where(c2d == 3, v3[:, None], tl.where(c2d == 4, v4[:, None], 0.0)),
+            ),
+        ),
     )
+    sums = tl.sum(mat, axis=0)
+    ptrs = tl.where(
+        col8 == 0, total_storage_stage_sum_ptr + current_step,
+        tl.where(
+            col8 == 1, river_storage_sum_ptr + current_step,
+            tl.where(
+                col8 == 2, flood_storage_sum_ptr + current_step,
+                tl.where(col8 == 3, flood_area_sum_ptr + current_step, total_stage_error_sum_ptr + current_step),
+            ),
+        ),
+    )
+    tl.atomic_add(ptrs, sums, mask=(col8 < 5) & (sums != 0.0), sem="relaxed")
 
-    tl.store(river_storage_ptr + levee_catchment_idx, r_sto, mask=mask)
-    tl.store(flood_storage_ptr + levee_catchment_idx, f_sto, mask=mask)
+    tl.store(river_storage_ptr + levee_catchment_idx, r_sto, mask=active)
+    tl.store(flood_storage_ptr + levee_catchment_idx, f_sto, mask=active)
     tl.store(protected_storage_ptr + levee_catchment_idx, p_sto, mask=mask)
-    tl.store(river_depth_ptr + levee_catchment_idx, r_dph, mask=mask)
-    tl.store(flood_depth_ptr + levee_catchment_idx, f_dph, mask=mask)
+    tl.store(river_depth_ptr + levee_catchment_idx, r_dph, mask=active)
+    tl.store(flood_depth_ptr + levee_catchment_idx, f_dph, mask=active)
     tl.store(protected_depth_ptr + levee_catchment_idx, p_dph, mask=mask)
-    tl.store(flood_fraction_ptr + levee_catchment_idx, f_frc, mask=mask)
+    tl.store(flood_fraction_ptr + levee_catchment_idx, f_frc, mask=active)
 
 
 @triton.jit
@@ -357,7 +418,7 @@ def compute_levee_bifurcation_outflow_kernel(
     bifurcation_cross_section_depth_ptr,   # *f32: Bifurcation cross-section depth
     river_depth_ptr,                            # *f32: River depth
     protected_depth_ptr,                        # *f32: Protected depth
-    river_height_ptr,                           # *f32: River bank height
+    river_bed_elevation_ptr,                    # *f32: River bed elevation
     catchment_elevation_ptr,                    # *f32: Catchment elevation
     is_levee_ptr,                               # *bool: Levee mask
     river_storage_ptr,                          # *f64: River storage
@@ -380,6 +441,7 @@ def compute_levee_bifurcation_outflow_kernel(
     time_step = tl.load(time_step_ptr)
     
     # Load indices
+    # Topology is never batched
     bifurcation_catchment_idx = tl.load(bifurcation_catchment_idx_ptr + offs, mask=mask, other=0)
     bifurcation_downstream_idx = tl.load(bifurcation_downstream_idx_ptr + offs, mask=mask, other=0)
 
@@ -390,46 +452,39 @@ def compute_levee_bifurcation_outflow_kernel(
         ) | (tl.load(is_dam_related_ptr + bifurcation_downstream_idx, mask=mask, other=0) != 0)
     
     # Load bifurcation properties
-    
     bifurcation_length = tl.load(bifurcation_length_ptr + offs, mask=mask, other=0.0)
     
-    # Derive diagnostics from persistent state.
-    catchment_elevation = tl.load(
-        catchment_elevation_ptr + bifurcation_catchment_idx,
-        mask=mask, other=0.0,
-    )
-    downstream_elevation = tl.load(
-        catchment_elevation_ptr + bifurcation_downstream_idx,
-        mask=mask, other=0.0,
-    )
-    # D2SFCELV = D2RIVELV + D2RIVDPH with D2RIVELV = D2ELEVTN - D2RIVHGT.
+    # D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT
+    # precomputed as river_bed_elevation.
     bifurcation_water_surface_elevation = (
         tl.load(river_depth_ptr + bifurcation_catchment_idx, mask=mask, other=0.0)
-        + (catchment_elevation
-           - tl.load(river_height_ptr + bifurcation_catchment_idx, mask=mask, other=0.0))
+        + tl.load(river_bed_elevation_ptr + bifurcation_catchment_idx, mask=mask, other=0.0)
     )
     bifurcation_water_surface_elevation_downstream = (
         tl.load(river_depth_ptr + bifurcation_downstream_idx, mask=mask, other=0.0)
-        + (downstream_elevation
-           - tl.load(river_height_ptr + bifurcation_downstream_idx, mask=mask, other=0.0))
+        + tl.load(river_bed_elevation_ptr + bifurcation_downstream_idx, mask=mask, other=0.0)
     )
     max_bifurcation_water_surface_elevation = tl.maximum(bifurcation_water_surface_elevation, bifurcation_water_surface_elevation_downstream)
 
-    # Protected-side WSE is only distinct at levee catchments.
+    # Protected-side WSE is only distinct at levee catchments (lazy gather).
+    is_lev_c = tl.load(is_levee_ptr + bifurcation_catchment_idx, mask=mask, other=False)
+    is_lev_d = tl.load(is_levee_ptr + bifurcation_downstream_idx, mask=mask, other=False)
+    mask_lev_c = mask & is_lev_c
+    mask_lev_d = mask & is_lev_d
     bifurcation_protected_water_surface_elevation = tl.where(
-        tl.load(is_levee_ptr + bifurcation_catchment_idx, mask=mask, other=False),
+        is_lev_c,
         tl.minimum(
-            catchment_elevation
-            + tl.load(protected_depth_ptr + bifurcation_catchment_idx, mask=mask, other=0.0),
+            tl.load(catchment_elevation_ptr + bifurcation_catchment_idx, mask=mask_lev_c, other=0.0)
+            + tl.load(protected_depth_ptr + bifurcation_catchment_idx, mask=mask_lev_c, other=0.0),
             bifurcation_water_surface_elevation,
         ),
         bifurcation_water_surface_elevation,
     )
     bifurcation_protected_water_surface_elevation_downstream = tl.where(
-        tl.load(is_levee_ptr + bifurcation_downstream_idx, mask=mask, other=False),
+        is_lev_d,
         tl.minimum(
-            downstream_elevation
-            + tl.load(protected_depth_ptr + bifurcation_downstream_idx, mask=mask, other=0.0),
+            tl.load(catchment_elevation_ptr + bifurcation_downstream_idx, mask=mask_lev_d, other=0.0)
+            + tl.load(protected_depth_ptr + bifurcation_downstream_idx, mask=mask_lev_d, other=0.0),
             bifurcation_water_surface_elevation_downstream,
         ),
         bifurcation_water_surface_elevation_downstream,
@@ -443,54 +498,56 @@ def compute_levee_bifurcation_outflow_kernel(
     sum_bifurcation_outflow = tl.zeros_like(bifurcation_length)
 
     for level in tl.static_range(num_bifurcation_levels):
-        
         level_idx = offs * num_bifurcation_levels + level
-        bifurcation_manning = tl.load(bifurcation_manning_ptr + level_idx, mask=mask, other=0.0)
-        bifurcation_cross_section_depth = tl.load(bifurcation_cross_section_depth_ptr + level_idx, mask=mask, other=0.0)
         bifurcation_elevation = tl.load(bifurcation_elevation_ptr + level_idx, mask=mask, other=0.0)
         if HAS_RESERVOIR:
             bifurcation_elevation = tl.where(
                 bifurcation_closed, DISABLED_BIFURCATION_ELEVATION, bifurcation_elevation
             )
-        
+
         if level == 0:
             current_max_wse = max_bifurcation_water_surface_elevation
         else:
             current_max_wse = max_bifurcation_protected_water_surface_elevation
 
         updated_bifurcation_cross_section_depth = tl.maximum(current_max_wse - bifurcation_elevation, 0.0)
-        
-        if level == 0:
-            semi_implicit_depth = hm.sqrt(
-                updated_bifurcation_cross_section_depth
-                * bifurcation_cross_section_depth,
-            )
-            bifurcation_semi_implicit_flow_depth = tl.where(
-                semi_implicit_depth <= 0.0,
-                updated_bifurcation_cross_section_depth,
-                semi_implicit_depth,
-            )
-        else:
-            bifurcation_semi_implicit_flow_depth = updated_bifurcation_cross_section_depth
-        
-        bifurcation_condition = bifurcation_semi_implicit_flow_depth > hm.constant(1e-5, bifurcation_semi_implicit_flow_depth)
+        csd_active = mask & (updated_bifurcation_cross_section_depth > 0.0)
         updated_bifurcation_outflow = tl.zeros_like(bifurcation_length)
-        if tl.sum((mask & bifurcation_condition).to(tl.int32), 0) > 0:
-            bifurcation_width = tl.load(bifurcation_width_ptr + level_idx, mask=mask, other=1.0)
-            bifurcation_outflow = tl.load(bifurcation_outflow_ptr + level_idx, mask=mask, other=0.0)
 
-            unit_bifurcation_outflow = hm.divide(bifurcation_outflow, bifurcation_width)
+        if tl.sum(csd_active.to(tl.int32), 0) > 0:
+            if level == 0:
+                bifurcation_cross_section_depth = tl.load(
+                    bifurcation_cross_section_depth_ptr + level_idx, mask=csd_active, other=0.0
+                )
+                semi_implicit_depth = hm.sqrt(
+                    updated_bifurcation_cross_section_depth
+                    * bifurcation_cross_section_depth,
+                )
+                bifurcation_semi_implicit_flow_depth = tl.where(
+                    semi_implicit_depth <= 0.0,
+                    updated_bifurcation_cross_section_depth,
+                    semi_implicit_depth,
+                )
+            else:
+                bifurcation_semi_implicit_flow_depth = updated_bifurcation_cross_section_depth
 
-            numerator = bifurcation_width * (
-                unit_bifurcation_outflow + gravity * time_step 
-                * bifurcation_semi_implicit_flow_depth * bifurcation_slope
-            )
-            denominator = 1.0 + gravity * time_step * (bifurcation_manning * bifurcation_manning) * tl.abs(unit_bifurcation_outflow) \
-                        * hm.divide(1.0, bifurcation_semi_implicit_flow_depth * bifurcation_semi_implicit_flow_depth * hm.cbrt(bifurcation_semi_implicit_flow_depth))
-            
-            updated_bifurcation_outflow = tl.where(
-                bifurcation_condition, hm.divide(numerator, denominator), 0.0
-            )
+            bifurcation_condition = bifurcation_semi_implicit_flow_depth > hm.constant(1e-5, bifurcation_semi_implicit_flow_depth)
+            active_flow = mask & bifurcation_condition
+            if tl.sum(active_flow.to(tl.int32), 0) > 0:
+                bifurcation_manning = tl.load(bifurcation_manning_ptr + level_idx, mask=active_flow, other=0.0)
+                bifurcation_width = tl.load(bifurcation_width_ptr + level_idx, mask=active_flow, other=1.0)
+                bifurcation_outflow = tl.load(bifurcation_outflow_ptr + level_idx, mask=active_flow, other=0.0)
+
+                unit_bifurcation_outflow = hm.divide(bifurcation_outflow, bifurcation_width)
+                numerator = bifurcation_width * (
+                    unit_bifurcation_outflow + gravity * time_step 
+                    * bifurcation_semi_implicit_flow_depth * bifurcation_slope
+                )
+                denominator = 1.0 + gravity * time_step * (bifurcation_manning * bifurcation_manning) * tl.abs(unit_bifurcation_outflow) \
+                            * hm.divide(1.0, bifurcation_semi_implicit_flow_depth * bifurcation_semi_implicit_flow_depth * hm.cbrt(bifurcation_semi_implicit_flow_depth))
+                updated_bifurcation_outflow = tl.where(
+                    bifurcation_condition, hm.divide(numerator, denominator), 0.0
+                )
         sum_bifurcation_outflow += updated_bifurcation_outflow
         tl.store(bifurcation_cross_section_depth_ptr + level_idx, updated_bifurcation_cross_section_depth, mask=mask)
         tl.store(bifurcation_outflow_ptr + level_idx, updated_bifurcation_outflow, mask=mask)
@@ -543,8 +600,7 @@ def compute_levee_stage_batched_kernel(
     river_depth_ptr,
     flood_depth_ptr,
     protected_depth_ptr,
-    river_height_ptr,
-    flood_depth_table_ptr,
+    flood_depth_table_soa_ptr,
     catchment_area_ptr,
     river_width_ptr,
     river_length_ptr,
@@ -560,30 +616,24 @@ def compute_levee_stage_batched_kernel(
     # Batch flags
     batched_river_length: tl.constexpr,
     batched_river_width: tl.constexpr,
-    batched_river_height: tl.constexpr,
     batched_catchment_area: tl.constexpr,
     batched_levee_crown_height: tl.constexpr,
     batched_levee_fraction: tl.constexpr,
     batched_levee_base_height: tl.constexpr,
-    batched_flood_depth_table: tl.constexpr
+    batched_flood_depth_table_soa: tl.constexpr
 ):
-    # --- Loop-based batched kernel ---
-    # Grid = cdiv(num_levees, BLOCK_SIZE), each block loops over members.
-    # Shared (non-member) parameters are loaded once and reused across members.
     pid = tl.program_id(0)
     levee_offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = levee_offs < num_levees
 
-    # Topology is never batched
     levee_catchment_idx = tl.load(levee_catchment_idx_ptr + levee_offs, mask=mask, other=0)
 
-    # ---- Load shared (non-member) parameters once ----
+    # Shared (non-member) parameters are loaded once and reused across members;
+    # each block loops over members (grid = cdiv(num_levees, BLOCK_SIZE)).
     if not batched_river_length:
         river_length_shared = tl.load(river_length_ptr + levee_catchment_idx, mask=mask, other=1.0)
     if not batched_river_width:
         river_width_shared = tl.load(river_width_ptr + levee_catchment_idx, mask=mask, other=1.0)
-    if not batched_river_height:
-        river_height_shared = tl.load(river_height_ptr + levee_catchment_idx, mask=mask, other=0.0)
     if not batched_catchment_area:
         catchment_area_shared = tl.load(catchment_area_ptr + levee_catchment_idx, mask=mask, other=0.0)
     if not batched_levee_crown_height:
@@ -593,9 +643,6 @@ def compute_levee_stage_batched_kernel(
     if not batched_levee_base_height:
         levee_base_height_shared = tl.load(levee_base_height_ptr + levee_offs, mask=mask, other=0.0)
 
-    # Pre-compute derived constants that don't change across members
-    if not batched_river_length and not batched_river_width and not batched_river_height:
-        river_max_storage_shared = river_length_shared * river_width_shared * river_height_shared
     if not batched_catchment_area and not batched_river_length:
         dwth_inc_shared = hm.divide(hm.divide(catchment_area_shared, river_length_shared), num_flood_levels)
     if not batched_levee_fraction and not batched_catchment_area and not batched_river_length:
@@ -607,65 +654,68 @@ def compute_levee_stage_batched_kernel(
     for t in tl.range(ensemble_size):
         member_offset_catchments = t * num_catchments
         member_offset_levees = t * num_levees
-
-        # Use pre-loaded shared values or load per-member batched values
-        river_length = tl.load(river_length_ptr + member_offset_catchments + levee_catchment_idx, mask=mask, other=1.0) if batched_river_length else river_length_shared
-        river_width = tl.load(river_width_ptr + member_offset_catchments + levee_catchment_idx, mask=mask, other=1.0) if batched_river_width else river_width_shared
-        river_height = tl.load(river_height_ptr + member_offset_catchments + levee_catchment_idx, mask=mask, other=0.0) if batched_river_height else river_height_shared
-        catchment_area = tl.load(catchment_area_ptr + member_offset_catchments + levee_catchment_idx, mask=mask, other=0.0) if batched_catchment_area else catchment_area_shared
-        levee_crown_height = tl.load(levee_crown_height_ptr + member_offset_levees + levee_offs, mask=mask, other=0.0) if batched_levee_crown_height else levee_crown_height_shared
-        levee_fraction = tl.load(levee_fraction_ptr + member_offset_levees + levee_offs, mask=mask, other=0.0) if batched_levee_fraction else levee_fraction_shared
-        levee_base_height = tl.load(levee_base_height_ptr + member_offset_levees + levee_offs, mask=mask, other=0.0) if batched_levee_base_height else levee_base_height_shared
-
-        # Use pre-computed derived constants when possible
-        if batched_river_length or batched_river_width or batched_river_height:
-            river_max_storage = river_length * river_width * river_height
-        else:
-            river_max_storage = river_max_storage_shared
-        if batched_catchment_area or batched_river_length:
-            dwth_inc = hm.divide(hm.divide(catchment_area, river_length), num_flood_levels)
-        else:
-            dwth_inc = dwth_inc_shared
-        if batched_levee_fraction or batched_catchment_area or batched_river_length:
-            levee_distance = levee_fraction * hm.divide(catchment_area, river_length)
-        else:
-            levee_distance = levee_distance_shared
-        if batched_levee_fraction:
-            ilev = hm.to_index(levee_fraction * num_flood_levels)
-        else:
-            ilev = ilev_shared
-
-        if batched_flood_depth_table:
-            table_base_offset = member_offset_catchments * num_flood_levels
-        else:
-            table_base_offset = 0
-
         cell = member_offset_catchments + levee_catchment_idx
+
+        river_storage_hp = tl.load(river_storage_ptr + cell, mask=mask, other=0.0)
+        flood_storage_hp = tl.load(flood_storage_ptr + cell, mask=mask, other=0.0)
         river_max_storage = tl.load(levee_river_max_storage_ptr + member_offset_levees + levee_offs, mask=mask, other=0.0)
         levee_base_storage = tl.load(levee_base_storage_ptr + member_offset_levees + levee_offs, mask=mask, other=0.0)
-        s_top = tl.load(levee_top_storage_ptr + member_offset_levees + levee_offs, mask=mask, other=0.0)
-        levee_fill_storage = tl.load(levee_fill_storage_ptr + member_offset_levees + levee_offs, mask=mask, other=0.0)
-        top_ilev = tl.load(levee_layer_top_storage_ptr + member_offset_levees + levee_offs, mask=mask, other=0.0)
-        r_sto, f_sto, p_sto, r_dph, f_dph, p_dph, f_frc = levee_stage_inline(
-            flood_depth_table_ptr + table_base_offset + levee_catchment_idx * num_flood_levels,
-            mask,
-            tl.load(river_storage_ptr + cell, mask=mask, other=0.0),
-            tl.load(flood_storage_ptr + cell, mask=mask, other=0.0),
-            tl.load(river_depth_ptr + cell, mask=mask, other=0.0),
-            tl.load(flood_depth_ptr + cell, mask=mask, other=0.0),
-            tl.load(flood_fraction_ptr + cell, mask=mask, other=0.0),
-            river_length, river_width, river_max_storage, dwth_inc, levee_distance, ilev,
-            levee_crown_height, levee_fraction, levee_base_height,
-            levee_base_storage, s_top, levee_fill_storage, top_ilev, num_flood_levels,
-        )
 
-        tl.store(river_storage_ptr + cell, r_sto, mask=mask)
-        tl.store(flood_storage_ptr + cell, f_sto, mask=mask)
-        tl.store(protected_storage_ptr + cell, p_sto, mask=mask)
-        tl.store(river_depth_ptr + cell, r_dph, mask=mask)
-        tl.store(flood_depth_ptr + cell, f_dph, mask=mask)
-        tl.store(protected_depth_ptr + cell, p_dph, mask=mask)
-        tl.store(flood_fraction_ptr + cell, f_frc, mask=mask)
+        total_storage = hm.to_compute(river_storage_hp + flood_storage_hp, river_max_storage)
+        active = mask & (total_storage > river_max_storage) & ~(total_storage < levee_base_storage)
+
+        if tl.sum(active.to(tl.int32), 0) > 0:
+            river_length = tl.load(river_length_ptr + cell, mask=active, other=1.0) if batched_river_length else river_length_shared
+            river_width = tl.load(river_width_ptr + cell, mask=active, other=1.0) if batched_river_width else river_width_shared
+            catchment_area = tl.load(catchment_area_ptr + cell, mask=active, other=0.0) if batched_catchment_area else catchment_area_shared
+            levee_crown_height = tl.load(levee_crown_height_ptr + member_offset_levees + levee_offs, mask=active, other=0.0) if batched_levee_crown_height else levee_crown_height_shared
+            levee_fraction = tl.load(levee_fraction_ptr + member_offset_levees + levee_offs, mask=active, other=0.0) if batched_levee_fraction else levee_fraction_shared
+            levee_base_height = tl.load(levee_base_height_ptr + member_offset_levees + levee_offs, mask=active, other=0.0) if batched_levee_base_height else levee_base_height_shared
+
+            if batched_catchment_area or batched_river_length:
+                dwth_inc = hm.divide(hm.divide(catchment_area, river_length), num_flood_levels)
+            else:
+                dwth_inc = dwth_inc_shared
+            if batched_levee_fraction or batched_catchment_area or batched_river_length:
+                levee_distance = levee_fraction * hm.divide(catchment_area, river_length)
+            else:
+                levee_distance = levee_distance_shared
+            if batched_levee_fraction:
+                ilev = hm.to_index(levee_fraction * num_flood_levels)
+            else:
+                ilev = ilev_shared
+
+            if batched_flood_depth_table_soa:
+                table_base_offset = member_offset_catchments * num_flood_levels
+            else:
+                table_base_offset = 0
+
+            s_top = tl.load(levee_top_storage_ptr + member_offset_levees + levee_offs, mask=active, other=0.0)
+            levee_fill_storage = tl.load(levee_fill_storage_ptr + member_offset_levees + levee_offs, mask=active, other=0.0)
+            top_ilev = tl.load(levee_layer_top_storage_ptr + member_offset_levees + levee_offs, mask=active, other=0.0)
+            r_sto, f_sto, p_sto, r_dph, f_dph, p_dph, f_frc = levee_stage_inline(
+                flood_depth_table_soa_ptr + table_base_offset + levee_catchment_idx,
+                num_catchments,
+                active,
+                river_storage_hp,
+                flood_storage_hp,
+                tl.load(river_depth_ptr + cell, mask=active, other=0.0),
+                tl.load(flood_depth_ptr + cell, mask=active, other=0.0),
+                tl.load(flood_fraction_ptr + cell, mask=active, other=0.0),
+                river_length, river_width, river_max_storage, dwth_inc, levee_distance, ilev,
+                levee_crown_height, levee_fraction, levee_base_height,
+                levee_base_storage, s_top, levee_fill_storage, top_ilev, num_flood_levels,
+            )
+            tl.store(river_storage_ptr + cell, r_sto, mask=active)
+            tl.store(flood_storage_ptr + cell, f_sto, mask=active)
+            tl.store(protected_storage_ptr + cell, p_sto, mask=mask)
+            tl.store(river_depth_ptr + cell, r_dph, mask=active)
+            tl.store(flood_depth_ptr + cell, f_dph, mask=active)
+            tl.store(protected_depth_ptr + cell, p_dph, mask=mask)
+            tl.store(flood_fraction_ptr + cell, f_frc, mask=active)
+        else:
+            tl.store(protected_storage_ptr + cell, 0.0, mask=mask)
+            tl.store(protected_depth_ptr + cell, 0.0, mask=mask)
 
 
 @triton.jit
@@ -681,7 +731,7 @@ def compute_levee_bifurcation_outflow_batched_kernel(
     bifurcation_cross_section_depth_ptr,   # *f32: Bifurcation cross-section depth
     river_depth_ptr,                            # *f32: River depth
     protected_depth_ptr,                        # *f32: Protected depth
-    river_height_ptr,                           # *f32: River bank height
+    river_bed_elevation_ptr,                    # *f32: River bed elevation
     catchment_elevation_ptr,                    # *f32: Catchment elevation
     is_levee_ptr,                               # *bool: Levee mask
     river_storage_ptr,                          # *f64: River storage
@@ -701,7 +751,7 @@ def compute_levee_bifurcation_outflow_batched_kernel(
     batched_bifurcation_width: tl.constexpr,
     batched_bifurcation_length: tl.constexpr,
     batched_bifurcation_elevation: tl.constexpr,
-    batched_river_height: tl.constexpr,
+    batched_river_bed_elevation: tl.constexpr,
     batched_catchment_elevation: tl.constexpr,
     is_dam_related_ptr=None,                    # *bool: dam-related catchment mask
     HAS_RESERVOIR: tl.constexpr = False,        # whether the reservoir module is active
@@ -720,7 +770,6 @@ def compute_levee_bifurcation_outflow_batched_kernel(
     member_offset_catchments = member_index * num_catchments
     member_offset_levels = member_index * num_bifurcation_paths * num_bifurcation_levels
     
-    # Load indices
     # Topology is never batched
     bifurcation_catchment_idx = tl.load(bifurcation_catchment_idx_ptr + offs, mask=mask, other=0)
     bifurcation_downstream_idx = tl.load(bifurcation_downstream_idx_ptr + offs, mask=mask, other=0)
@@ -734,14 +783,13 @@ def compute_levee_bifurcation_outflow_batched_kernel(
     # Load bifurcation properties
     bifurcation_length = tl.load(bifurcation_length_ptr + (member_offset_paths if batched_bifurcation_length else 0) + offs, mask=mask, other=0.0)
     
-    # Derive diagnostics from this member's source fields.
     catchment_cell = member_offset_catchments + bifurcation_catchment_idx
     downstream_cell = member_offset_catchments + bifurcation_downstream_idx
-    catchment_height_idx = (
-        catchment_cell if batched_river_height else bifurcation_catchment_idx
+    catchment_bed_idx = (
+        catchment_cell if batched_river_bed_elevation else bifurcation_catchment_idx
     )
-    downstream_height_idx = (
-        downstream_cell if batched_river_height else bifurcation_downstream_idx
+    downstream_bed_idx = (
+        downstream_cell if batched_river_bed_elevation else bifurcation_downstream_idx
     )
     catchment_elevation_idx = (
         catchment_cell
@@ -751,107 +799,104 @@ def compute_levee_bifurcation_outflow_batched_kernel(
         downstream_cell
         if batched_catchment_elevation else bifurcation_downstream_idx
     )
-    catchment_elevation = tl.load(
-        catchment_elevation_ptr + catchment_elevation_idx,
-        mask=mask, other=0.0,
-    )
-    downstream_elevation = tl.load(
-        catchment_elevation_ptr + downstream_elevation_idx,
-        mask=mask, other=0.0,
-    )
-    # D2SFCELV = D2RIVELV + D2RIVDPH with D2RIVELV = D2ELEVTN - D2RIVHGT.
+    # D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT
+    # precomputed as river_bed_elevation.
     bifurcation_water_surface_elevation = (
         tl.load(river_depth_ptr + catchment_cell, mask=mask, other=0.0)
-        + (catchment_elevation
-           - tl.load(river_height_ptr + catchment_height_idx, mask=mask, other=0.0))
+        + tl.load(river_bed_elevation_ptr + catchment_bed_idx, mask=mask, other=0.0)
     )
     bifurcation_water_surface_elevation_downstream = (
         tl.load(river_depth_ptr + downstream_cell, mask=mask, other=0.0)
-        + (downstream_elevation
-           - tl.load(river_height_ptr + downstream_height_idx, mask=mask, other=0.0))
+        + tl.load(river_bed_elevation_ptr + downstream_bed_idx, mask=mask, other=0.0)
     )
     max_bifurcation_water_surface_elevation = tl.maximum(bifurcation_water_surface_elevation, bifurcation_water_surface_elevation_downstream)
 
+    is_lev_c = tl.load(is_levee_ptr + bifurcation_catchment_idx, mask=mask, other=False)
+    is_lev_d = tl.load(is_levee_ptr + bifurcation_downstream_idx, mask=mask, other=False)
+    mask_lev_c = mask & is_lev_c
+    mask_lev_d = mask & is_lev_d
     bifurcation_protected_water_surface_elevation = tl.where(
-        tl.load(is_levee_ptr + bifurcation_catchment_idx, mask=mask, other=False),
+        is_lev_c,
         tl.minimum(
-            catchment_elevation
-            + tl.load(protected_depth_ptr + catchment_cell, mask=mask, other=0.0),
+            tl.load(catchment_elevation_ptr + catchment_elevation_idx, mask=mask_lev_c, other=0.0)
+            + tl.load(protected_depth_ptr + catchment_cell, mask=mask_lev_c, other=0.0),
             bifurcation_water_surface_elevation,
         ),
         bifurcation_water_surface_elevation,
     )
     bifurcation_protected_water_surface_elevation_downstream = tl.where(
-        tl.load(is_levee_ptr + bifurcation_downstream_idx, mask=mask, other=False),
+        is_lev_d,
         tl.minimum(
-            downstream_elevation
-            + tl.load(protected_depth_ptr + downstream_cell, mask=mask, other=0.0),
+            tl.load(catchment_elevation_ptr + downstream_elevation_idx, mask=mask_lev_d, other=0.0)
+            + tl.load(protected_depth_ptr + downstream_cell, mask=mask_lev_d, other=0.0),
             bifurcation_water_surface_elevation_downstream,
         ),
         bifurcation_water_surface_elevation_downstream,
     )
     max_bifurcation_protected_water_surface_elevation = tl.maximum(bifurcation_protected_water_surface_elevation, bifurcation_protected_water_surface_elevation_downstream)
 
-    # Bifurcation slope (clamped similarly to flood slope)
     bifurcation_slope = hm.divide(bifurcation_water_surface_elevation - bifurcation_water_surface_elevation_downstream, bifurcation_length)
     bifurcation_slope = hm.clamp(bifurcation_slope, -ROUTING_SLOPE_LIMIT, ROUTING_SLOPE_LIMIT)
 
     sum_bifurcation_outflow = tl.zeros_like(bifurcation_length)
 
-    # Base offsets for level-dependent arrays
     manning_base = (member_offset_levels if batched_bifurcation_manning else 0)
     width_base = (member_offset_levels if batched_bifurcation_width else 0)
     elevation_base = (member_offset_levels if batched_bifurcation_elevation else 0)
 
     for level in tl.static_range(num_bifurcation_levels):
-        
         level_idx = offs * num_bifurcation_levels + level
-        bifurcation_manning = tl.load(bifurcation_manning_ptr + manning_base + level_idx, mask=mask, other=0.0)
-        bifurcation_cross_section_depth = tl.load(bifurcation_cross_section_depth_ptr + member_offset_levels + level_idx, mask=mask, other=0.0)
         bifurcation_elevation = tl.load(bifurcation_elevation_ptr + elevation_base + level_idx, mask=mask, other=0.0)
         if HAS_RESERVOIR:
             bifurcation_elevation = tl.where(
                 bifurcation_closed, DISABLED_BIFURCATION_ELEVATION, bifurcation_elevation
             )
-        
+
         if level == 0:
             current_max_wse = max_bifurcation_water_surface_elevation
         else:
             current_max_wse = max_bifurcation_protected_water_surface_elevation
 
         updated_bifurcation_cross_section_depth = tl.maximum(current_max_wse - bifurcation_elevation, 0.0)
-        
-        if level == 0:
-            semi_implicit_depth = hm.sqrt(
-                updated_bifurcation_cross_section_depth
-                * bifurcation_cross_section_depth,
-            )
-            bifurcation_semi_implicit_flow_depth = tl.where(
-                semi_implicit_depth <= 0.0,
-                updated_bifurcation_cross_section_depth,
-                semi_implicit_depth,
-            )
-        else:
-            bifurcation_semi_implicit_flow_depth = updated_bifurcation_cross_section_depth
-        
-        bifurcation_condition = bifurcation_semi_implicit_flow_depth > hm.constant(1e-5, bifurcation_semi_implicit_flow_depth)
+        csd_active = mask & (updated_bifurcation_cross_section_depth > 0.0)
         updated_bifurcation_outflow = tl.zeros_like(bifurcation_length)
-        if tl.sum((mask & bifurcation_condition).to(tl.int32), 0) > 0:
-            bifurcation_width = tl.load(bifurcation_width_ptr + width_base + level_idx, mask=mask, other=1.0)
-            bifurcation_outflow = tl.load(bifurcation_outflow_ptr + member_offset_levels + level_idx, mask=mask, other=0.0)
 
-            unit_bifurcation_outflow = hm.divide(bifurcation_outflow, bifurcation_width)
+        if tl.sum(csd_active.to(tl.int32), 0) > 0:
+            if level == 0:
+                bifurcation_cross_section_depth = tl.load(
+                    bifurcation_cross_section_depth_ptr + member_offset_levels + level_idx,
+                    mask=csd_active,
+                    other=0.0,
+                )
+                semi_implicit_depth = hm.sqrt(
+                    updated_bifurcation_cross_section_depth
+                    * bifurcation_cross_section_depth,
+                )
+                bifurcation_semi_implicit_flow_depth = tl.where(
+                    semi_implicit_depth <= 0.0,
+                    updated_bifurcation_cross_section_depth,
+                    semi_implicit_depth,
+                )
+            else:
+                bifurcation_semi_implicit_flow_depth = updated_bifurcation_cross_section_depth
 
-            numerator = bifurcation_width * (
-                unit_bifurcation_outflow + gravity * time_step 
-                * bifurcation_semi_implicit_flow_depth * bifurcation_slope
-            )
-            denominator = 1.0 + gravity * time_step * (bifurcation_manning * bifurcation_manning) * tl.abs(unit_bifurcation_outflow) \
-                        * hm.divide(1.0, bifurcation_semi_implicit_flow_depth * bifurcation_semi_implicit_flow_depth * hm.cbrt(bifurcation_semi_implicit_flow_depth))
-            
-            updated_bifurcation_outflow = tl.where(
-                bifurcation_condition, hm.divide(numerator, denominator), 0.0
-            )
+            bifurcation_condition = bifurcation_semi_implicit_flow_depth > hm.constant(1e-5, bifurcation_semi_implicit_flow_depth)
+            active_flow = mask & bifurcation_condition
+            if tl.sum(active_flow.to(tl.int32), 0) > 0:
+                bifurcation_manning = tl.load(bifurcation_manning_ptr + manning_base + level_idx, mask=active_flow, other=0.0)
+                bifurcation_width = tl.load(bifurcation_width_ptr + width_base + level_idx, mask=active_flow, other=1.0)
+                bifurcation_outflow = tl.load(bifurcation_outflow_ptr + member_offset_levels + level_idx, mask=active_flow, other=0.0)
+
+                unit_bifurcation_outflow = hm.divide(bifurcation_outflow, bifurcation_width)
+                numerator = bifurcation_width * (
+                    unit_bifurcation_outflow + gravity * time_step 
+                    * bifurcation_semi_implicit_flow_depth * bifurcation_slope
+                )
+                denominator = 1.0 + gravity * time_step * (bifurcation_manning * bifurcation_manning) * tl.abs(unit_bifurcation_outflow) \
+                            * hm.divide(1.0, bifurcation_semi_implicit_flow_depth * bifurcation_semi_implicit_flow_depth * hm.cbrt(bifurcation_semi_implicit_flow_depth))
+                updated_bifurcation_outflow = tl.where(
+                    bifurcation_condition, hm.divide(numerator, denominator), 0.0
+                )
         sum_bifurcation_outflow += updated_bifurcation_outflow
         tl.store(bifurcation_cross_section_depth_ptr + member_offset_levels + level_idx, updated_bifurcation_cross_section_depth, mask=mask)
         tl.store(bifurcation_outflow_ptr + member_offset_levels + level_idx, updated_bifurcation_outflow, mask=mask)

@@ -50,8 +50,7 @@ static inline float bifurcation_outflow_inline(long path, long member,
     device const float* bifurcation_elevation_ptr,
     device float* bifurcation_cross_section_depth_ptr,
     device const float* river_depth_ptr,
-    device const float* river_height_ptr,
-    device const float* catchment_elevation_ptr,
+    device const float* river_bed_elevation_ptr,
     device const cmf_storage* river_storage_ptr,
     device const cmf_storage* flood_storage_ptr,
     float gravity,
@@ -63,8 +62,7 @@ static inline float bifurcation_outflow_inline(long path, long member,
     bool batched_bifurcation_width,
     bool batched_bifurcation_length,
     bool batched_bifurcation_elevation,
-    bool batched_river_height,
-    bool batched_catchment_elevation,
+    bool batched_river_bed_elevation,
     device const uchar* is_dam_related_ptr,
     bool has_reservoir) {
     long num_paths = num_bifurcation_paths;
@@ -80,21 +78,16 @@ static inline float bifurcation_outflow_inline(long path, long member,
     long length_idx = batched_bifurcation_length
         ? path_offset + path : path;
     float length = bifurcation_length_ptr[length_idx];
-    long catchment_height_idx = batched_river_height
+    long catchment_bed_idx = batched_river_bed_elevation
         ? catchment_cell : (long)catchment;
-    long downstream_height_idx = batched_river_height
+    long downstream_bed_idx = batched_river_bed_elevation
         ? downstream_cell : (long)downstream;
-    long catchment_elevation_idx = batched_catchment_elevation
-        ? catchment_cell : (long)catchment;
-    long downstream_elevation_idx = batched_catchment_elevation
-        ? downstream_cell : (long)downstream;
-    // D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT.
+    // D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT
+    // precomputed as river_bed_elevation.
     float water_surface = river_depth_ptr[catchment_cell]
-        + (catchment_elevation_ptr[catchment_elevation_idx]
-           - river_height_ptr[catchment_height_idx]);
+        + river_bed_elevation_ptr[catchment_bed_idx];
     float downstream_surface = river_depth_ptr[downstream_cell]
-        + (catchment_elevation_ptr[downstream_elevation_idx]
-           - river_height_ptr[downstream_height_idx]);
+        + river_bed_elevation_ptr[downstream_bed_idx];
     float maximum_surface = max(water_surface, downstream_surface);
     float slope = clamp(
         cmf_div(water_surface - downstream_surface, length), -CMF_ROUTING_SLOPE_LIMIT, CMF_ROUTING_SLOPE_LIMIT);
@@ -110,19 +103,28 @@ static inline float bifurcation_outflow_inline(long path, long member,
     for (int level = 0; level < num_bifurcation_levels; ++level) {
         long local_level = path_level + level;
         long state_level = level_offset + local_level;
-        BifurcationLevelResult result = bifurcation_level_inline(
-            bifurcation_outflow_ptr[state_level],
-            bifurcation_cross_section_depth_ptr[state_level],
-            maximum_surface,
-            closed ? CMF_DISABLED_BIFURCATION_ELEVATION
-                   : bifurcation_elevation_ptr[elevation_offset + local_level],
-            bifurcation_width_ptr[width_offset + local_level],
-            bifurcation_manning_ptr[manning_offset + local_level],
-            slope, gravity, time_step, true);
-        bifurcation_cross_section_depth_ptr[state_level] =
-            result.cross_section_depth;
-        bifurcation_outflow_ptr[state_level] = result.outflow;
-        total_outflow += result.outflow;
+        float elev = closed ? CMF_DISABLED_BIFURCATION_ELEVATION
+                            : bifurcation_elevation_ptr[elevation_offset + local_level];
+        float upd_csd = max(maximum_surface - elev, 0.0f);
+        float upd_out = 0.0f;
+        if (upd_csd > 0.0f) {
+            float prev_csd = bifurcation_cross_section_depth_ptr[state_level];
+            float flow_depth = max(cmf_sqrt(upd_csd * prev_csd), cmf_sqrt(upd_csd * 0.01f));
+            if (flow_depth > 1e-5f) {
+                BifurcationLevelResult result = bifurcation_level_inline(
+                    bifurcation_outflow_ptr[state_level],
+                    prev_csd,
+                    maximum_surface,
+                    elev,
+                    bifurcation_width_ptr[width_offset + local_level],
+                    bifurcation_manning_ptr[manning_offset + local_level],
+                    slope, gravity, time_step, true);
+                upd_out = result.outflow;
+            }
+        }
+        bifurcation_cross_section_depth_ptr[state_level] = upd_csd;
+        bifurcation_outflow_ptr[state_level] = upd_out;
+        total_outflow += upd_out;
     }
 
     // v4.23 storage-change limiter; a path whose levels sum to zero is left as is.
@@ -202,8 +204,7 @@ float flow = bifurcation_outflow_inline(path, member,
     args.bifurcation_elevation_ptr,
     args.bifurcation_cross_section_depth_ptr,
     args.river_depth_ptr,
-    args.river_height_ptr,
-    args.catchment_elevation_ptr,
+    args.river_bed_elevation_ptr,
     args.river_storage_ptr,
     args.flood_storage_ptr,
     *args.gravity,
@@ -215,8 +216,7 @@ float flow = bifurcation_outflow_inline(path, member,
     batched_bifurcation_width,
     batched_bifurcation_length,
     batched_bifurcation_elevation,
-    batched_river_height,
-    batched_catchment_elevation,
+    batched_river_bed_elevation,
     args.is_dam_related_ptr + (batched_is_dam_related ? member * num_catchments : 0),
     HAS_RESERVOIR);
 #ifdef HF_HP_ENABLED

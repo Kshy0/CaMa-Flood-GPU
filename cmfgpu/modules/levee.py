@@ -147,6 +147,15 @@ class LeveeModule(AbstractModule):
         mask[self.levee_catchment_idx] = True
         return mask
 
+    def _flood_depth_table(self) -> torch.Tensor:
+        """Catchment-major view of the device-resident level-major table.
+
+        The input table lives on the CPU after initialization, so derived
+        levee thresholds read the resident copy and a parameter change can
+        re-derive them without a host transfer.
+        """
+        return self.base.flood_depth_table_soa.transpose(-2, -1)
+
     def _interp_lookup(
         self, table: torch.Tensor, position: torch.Tensor
     ) -> torch.Tensor:
@@ -157,7 +166,7 @@ class LeveeModule(AbstractModule):
         rows = self.gather_tensor(
             table,
             self.levee_catchment_idx,
-            batched=self.base.is_batched("flood_depth_table"),
+            batched=self.base.is_batched("flood_depth_table_soa"),
         )
         # rows: (L, M) or (T, L, M)
 
@@ -226,7 +235,7 @@ class LeveeModule(AbstractModule):
         # validator) out of the table gather.
         fraction = torch.nan_to_num(self.levee_fraction, nan=0.0)
         return self._interp_lookup(
-            self.base.flood_depth_table,
+            self._flood_depth_table(),
             fraction * self.base.num_flood_levels,
         )
 
@@ -240,12 +249,16 @@ class LeveeModule(AbstractModule):
         subsequent layers or the post-loop extrapolation used by the final
         base storage.
         """
-        length, width, area, table = (
+        length, width, area = (
             self.gather_tensor(
                 getattr(self.base, name), self.levee_catchment_idx,
                 batched=self.base.is_batched(name),
             )
-            for name in ("river_length", "river_width", "catchment_area", "flood_depth_table")
+            for name in ("river_length", "river_width", "catchment_area")
+        )
+        table = self.gather_tensor(
+            self._flood_depth_table(), self.levee_catchment_idx,
+            batched=self.base.is_batched("flood_depth_table_soa"),
         )
         levels = length.new_tensor(self.base.num_flood_levels)
         increment = (area / length) / levels

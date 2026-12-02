@@ -25,7 +25,7 @@ __device__ __forceinline__ void k_levee_stage_cell(
     STO* __restrict__ protected_storage,
     REAL* __restrict__ river_depth, REAL* __restrict__ flood_depth,
     REAL* __restrict__ protected_depth,
-    const REAL* __restrict__ river_height, const REAL* __restrict__ flood_depth_table,
+    const REAL* __restrict__ flood_depth_table,  // level-major (levels, catchments)
     const REAL* __restrict__ catchment_area, const REAL* __restrict__ river_width,
     const REAL* __restrict__ river_length,
     const REAL* __restrict__ levee_base_height,
@@ -38,7 +38,7 @@ __device__ __forceinline__ void k_levee_stage_cell(
     REAL* __restrict__ flood_area_sum,
     REAL* __restrict__ total_stage_error_sum,
     const int* __restrict__ current_step_ptr,
-    int num_levees, int num_flood_levels, int li)
+    int num_levees, int num_flood_levels, long num_catchments, int li)
 {
     REAL log_sum[CMF_LEVEE_LOG_SUMS];
     if constexpr (LOG) {
@@ -54,26 +54,20 @@ __device__ __forceinline__ void k_levee_stage_cell(
     if (li < num_levees) {
 
         int ci = __ldg(levee_catchment_idx + li);
-        REAL rl = __ldg(river_length + ci);
-        REAL rw = __ldg(river_width + ci);
-        REAL rh = __ldg(river_height + ci);
-        REAL ca = __ldg(catchment_area + ci);
-
-        REAL l_frac = __ldg(levee_fraction + li);
-        REAL l_base_h = __ldg(levee_base_height + li);
-        REAL l_crown = fmax(__ldg(levee_crown_height + li), l_base_h);
-
         STO riv_sto_curr_hp = river_storage[ci];
         STO fld_sto_curr_hp = flood_storage[ci];
         STO total_sto_hp = riv_sto_curr_hp + fld_sto_curr_hp;
         REAL total_sto = (REAL)total_sto_hp;
 
-        REAL riv_max_sto = levee_river_max_storage[li];
+        REAL riv_max_sto = __ldg(levee_river_max_storage + li);
+        const REAL levee_base_sto = __ldg(levee_base_storage + li);
 
-        // Case 0, water only in the river channel: the default stage stands and
-        // the protected side is dry.
-        if (!(total_sto > riv_max_sto)) {
+        // Case 0, water only in the river channel, and Case 1, below the levee
+        // base: the default stage stands and the protected side is dry, so the
+        // geometry gathers and the unchanged river/flood state writes are skipped.
+        if (!(total_sto > riv_max_sto) || (total_sto < levee_base_sto)) {
             if constexpr (LOG) {
+                REAL ca = __ldg(catchment_area + ci);
                 log_sum[0] += total_sto * (REAL)1e-9;
                 log_sum[2] += (REAL)riv_sto_curr_hp * (REAL)1e-9;
                 log_sum[3] += (REAL)fld_sto_curr_hp * (REAL)1e-9;
@@ -83,18 +77,25 @@ __device__ __forceinline__ void k_levee_stage_cell(
             protected_depth[ci] = (REAL)0.0;
         } else {
 
+        REAL rl = __ldg(river_length + ci);
+        REAL rw = __ldg(river_width + ci);
+        REAL ca = __ldg(catchment_area + ci);
+
+        REAL l_frac = __ldg(levee_fraction + li);
+        REAL l_base_h = __ldg(levee_base_height + li);
+        REAL l_crown = fmax(__ldg(levee_crown_height + li), l_base_h);
+
         REAL dwth_inc = (ca / rl) / (REAL)num_flood_levels;
         REAL levee_dist = l_frac * (ca / rl);
 
         REAL s_curr = riv_max_sto;
         REAL dhgt_pre = (REAL)0;
         REAL dwth_pre = rw;
-        const REAL levee_base_sto = levee_base_storage[li];
-        const REAL s_top = levee_top_storage[li];
-        const REAL levee_fill_sto = levee_fill_storage[li];
-        const REAL top_ilev = levee_layer_top_storage[li];
-        const bool case3 = total_sto >= levee_base_sto && total_sto >= s_top && total_sto < levee_fill_sto;
-        const bool case4 = total_sto >= levee_base_sto && total_sto >= s_top && !(total_sto < levee_fill_sto);
+        const REAL s_top = __ldg(levee_top_storage + li);
+        const REAL levee_fill_sto = __ldg(levee_fill_storage + li);
+        const REAL top_ilev = __ldg(levee_layer_top_storage + li);
+        const bool case3 = total_sto >= s_top && total_sto < levee_fill_sto;
+        const bool case4 = total_sto >= s_top && !(total_sto < levee_fill_sto);
 
         int ilev = (int)(l_frac * (REAL)num_flood_levels);
         if (ilev >= num_flood_levels) ilev = num_flood_levels - 1;
@@ -109,10 +110,10 @@ __device__ __forceinline__ void k_levee_stage_cell(
         REAL gradient_c4 = (REAL)0.0;
         bool found_c4 = false;
 
-        for (int i = 0; i < num_flood_levels; ++i) {
+        for (int i = 0; (case3 || case4) && i < num_flood_levels; ++i) {
             if ((!case3 || found_B) && (!case4 || found_c4)) break;
 
-            REAL depth_val = __ldg(flood_depth_table + (long)ci * num_flood_levels + i);
+            REAL depth_val = __ldg(flood_depth_table + (long)i * num_catchments + ci);
             REAL dhgt_seg = depth_val - dhgt_pre;
             REAL dwth_mid = dwth_pre + (REAL)0.5 * dwth_inc;
             REAL dsto_seg = rl * dwth_mid * dhgt_seg;
@@ -151,14 +152,12 @@ __device__ __forceinline__ void k_levee_stage_cell(
         STO r_sto = riv_sto_curr_hp;
         STO f_sto = fld_sto_curr_hp;
         STO p_sto = (STO)0;
-        REAL r_dph = __ldg(river_depth + ci);
-        REAL f_dph = __ldg(flood_depth + ci);
+        REAL r_dph = (REAL)0.0;
+        REAL f_dph = (REAL)0.0;
         REAL p_dph = (REAL)0.0;
-        REAL f_frc = __ldg(flood_fraction + ci);
+        REAL f_frc = (REAL)0.0;
 
-        if (total_sto < levee_base_sto) {
-            // Case 1, below the levee base: the default stage stands.
-        } else if (total_sto < s_top) {
+        if (total_sto < s_top) {
             // Case 2, river side below the crown, protected side dry.
             REAL dsto_add = total_sto - levee_base_sto;
             REAL dwth_add = levee_dist + rw;
@@ -195,6 +194,8 @@ __device__ __forceinline__ void k_levee_stage_cell(
         } else {
             // Case 4, above the crown: the default river stage stands, with the
             // unclamped default-stage flood fraction.
+            r_dph = __ldg(river_depth + ci);
+            f_dph = __ldg(flood_depth + ci);
             REAL dwth_add = (REAL)0.0;
             if (found_c4) {
                 REAL dsto_add = total_sto - dsto_fil_c4;
@@ -252,12 +253,13 @@ __device__ __forceinline__ void levee_stage(const A& a, long t)
     k_levee_stage_cell<REAL, STO, LOG>(
         a.levee_catchment_idx_ptr, a.levee_river_max_storage_ptr, a.levee_base_storage_ptr, a.levee_top_storage_ptr, a.levee_fill_storage_ptr, a.levee_layer_top_storage_ptr, a.river_storage_ptr, a.flood_storage_ptr,
         a.protected_storage_ptr, a.river_depth_ptr, a.flood_depth_ptr, a.protected_depth_ptr,
-        a.river_height_ptr, a.flood_depth_table_ptr, a.catchment_area_ptr, a.river_width_ptr,
+        a.flood_depth_table_soa_ptr, a.catchment_area_ptr, a.river_width_ptr,
         a.river_length_ptr, a.levee_base_height_ptr, a.levee_crown_height_ptr,
         a.levee_fraction_ptr, a.flood_fraction_ptr, balance.total_storage_stage_sum_ptr,
         balance.river_storage_sum_ptr, balance.flood_storage_sum_ptr,
         balance.flood_area_sum_ptr, balance.total_stage_error_sum_ptr,
-        balance.current_step_ptr, a.num_levees, a.num_flood_levels, t);
+        balance.current_step_ptr, a.num_levees, a.num_flood_levels,
+        (long)a.num_catchments, t);
 }
 
 template <typename REAL, typename STO>
@@ -268,7 +270,7 @@ __device__ __forceinline__ void k_levee_bif_outflow_cell(
     const REAL* __restrict__ elevation, REAL* __restrict__ cs_depth,
     const REAL* __restrict__ river_depth,
     const REAL* __restrict__ protected_depth,
-    const REAL* __restrict__ river_height,
+    const REAL* __restrict__ river_bed_elevation,
     const REAL* __restrict__ catchment_elevation,
     const bool* __restrict__ is_levee,
     const STO* __restrict__ river_storage,
@@ -283,18 +285,15 @@ __device__ __forceinline__ void k_levee_bif_outflow_cell(
     int di = __ldg(dn_idx + t);
     REAL blen = __ldg(length + t);
 
-    REAL elevation_c = __ldg(catchment_elevation + ci);
-    REAL elevation_d = __ldg(catchment_elevation + di);
-    // D2SFCELV = D2RIVELV + D2RIVDPH with D2RIVELV = D2ELEVTN - D2RIVHGT.
-    REAL wse_c = __ldg(river_depth + ci)
-        + (elevation_c - __ldg(river_height + ci));
-    REAL wse_d = __ldg(river_depth + di)
-        + (elevation_d - __ldg(river_height + di));
+    // D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT
+    // precomputed as river_bed_elevation.
+    REAL wse_c = __ldg(river_depth + ci) + __ldg(river_bed_elevation + ci);
+    REAL wse_d = __ldg(river_depth + di) + __ldg(river_bed_elevation + di);
     REAL max_wse = fmax(wse_c, wse_d);
     REAL pwse_c = is_levee[ci]
-        ? fmin(elevation_c + __ldg(protected_depth + ci), wse_c) : wse_c;
+        ? fmin(__ldg(catchment_elevation + ci) + __ldg(protected_depth + ci), wse_c) : wse_c;
     REAL pwse_d = is_levee[di]
-        ? fmin(elevation_d + __ldg(protected_depth + di), wse_d) : wse_d;
+        ? fmin(__ldg(catchment_elevation + di) + __ldg(protected_depth + di), wse_d) : wse_d;
     REAL max_pwse = fmax(pwse_c, pwse_d);
 
     REAL slope = (wse_c - wse_d) / blen;
@@ -310,13 +309,15 @@ __device__ __forceinline__ void k_levee_bif_outflow_cell(
         REAL elv = closed ? (REAL)CMF_DISABLED_BIFURCATION_ELEVATION
                           : __ldg(elevation + level_idx);
         REAL upd_csd = fmax(current_max_wse - elv, (REAL)0.0);
-        REAL semi_depth;
-        if (lv == 0) {
-            REAL old_csd = __ldg(cs_depth + level_idx);
-            semi_depth = sqrt(upd_csd * old_csd);
-            if (semi_depth <= (REAL)0.0) semi_depth = upd_csd;
-        } else {
-            semi_depth = upd_csd;
+        REAL semi_depth = (REAL)0.0;
+        if (upd_csd > (REAL)0.0) {
+            if (lv == 0) {
+                REAL old_csd = __ldg(cs_depth + level_idx);
+                semi_depth = sqrt(upd_csd * old_csd);
+                if (semi_depth <= (REAL)0.0) semi_depth = upd_csd;
+            } else {
+                semi_depth = upd_csd;
+            }
         }
 
         bool flow_condition = semi_depth > (REAL)1e-5;
@@ -379,7 +380,7 @@ __device__ __forceinline__ void levee_bif_outflow(const A& a, long t)
         a.bifurcation_manning_ptr, a.bifurcation_outflow_ptr, a.bifurcation_width_ptr,
         a.bifurcation_length_ptr, a.bifurcation_elevation_ptr,
         a.bifurcation_cross_section_depth_ptr, a.river_depth_ptr, a.protected_depth_ptr,
-        a.river_height_ptr, a.catchment_elevation_ptr, a.is_levee_ptr, a.river_storage_ptr,
+        a.river_bed_elevation_ptr, a.catchment_elevation_ptr, a.is_levee_ptr, a.river_storage_ptr,
         a.flood_storage_ptr, a.protected_storage_ptr, a.outgoing_storage_ptr, a.gravity,
         a.time_step_ptr, a.num_bifurcation_levels,
         cmf_bifurcation_closed<HAS_RESERVOIR>(a, t), t);
@@ -406,9 +407,8 @@ __device__ __forceinline__ void levee_stage_members(A a, long t, long member)
     a.flood_depth_ptr += member_offset;
     a.protected_depth_ptr += member_offset;
     a.flood_fraction_ptr += member_offset;
-    if (a.batched_river_height) a.river_height_ptr += member_offset;
-    if (a.batched_flood_depth_table)
-        a.flood_depth_table_ptr += member_offset * a.num_flood_levels;
+    if (a.batched_flood_depth_table_soa)
+        a.flood_depth_table_soa_ptr += member_offset * a.num_flood_levels;
     if (a.batched_catchment_area) a.catchment_area_ptr += member_offset;
     if (a.batched_river_width) a.river_width_ptr += member_offset;
     if (a.batched_river_length) a.river_length_ptr += member_offset;
@@ -439,7 +439,7 @@ __device__ __forceinline__ void levee_bif_outflow_members(A a, long t, long memb
     if (a.batched_bifurcation_width) a.bifurcation_width_ptr += level_offset;
     if (a.batched_bifurcation_length) a.bifurcation_length_ptr += path_offset;
     if (a.batched_bifurcation_elevation) a.bifurcation_elevation_ptr += level_offset;
-    if (a.batched_river_height) a.river_height_ptr += member_offset;
+    if (a.batched_river_bed_elevation) a.river_bed_elevation_ptr += member_offset;
     if (a.batched_catchment_elevation) a.catchment_elevation_ptr += member_offset;
     levee_bif_outflow<REAL, STO, HAS_RESERVOIR>(a, t);
 }

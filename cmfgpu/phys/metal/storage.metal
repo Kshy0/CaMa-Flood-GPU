@@ -111,7 +111,8 @@ static inline FloodStageResult flood_stage_inline(
     float catchment_area,
     float river_width,
     float river_length,
-    device const float* flood_depth_table,
+    device const float* flood_depth_table_col,
+    long table_stride,
     int num_flood_levels,
     bool has_levee
 ) {
@@ -141,7 +142,7 @@ static inline FloodStageResult flood_stage_inline(
     float next_flood_depth = 0.0f;
 
     for (int level_idx = 0; level_idx < num_flood_levels; ++level_idx) {
-        float current_height = flood_depth_table[level_idx];
+        float current_height = flood_depth_table_col[(long)level_idx * table_stride];
         float current_width = river_width
             + (float)(level_idx + 1) * width_increment;
         float storage_increment = river_length * 0.5f
@@ -303,15 +304,13 @@ long num_catchments = *args.num_catchments;
     float catchment_area = args.catchment_area_ptr[catchment_area_idx];
     float river_width = args.river_width_ptr[river_width_idx];
     float river_length = args.river_length_ptr[river_length_idx];
-    long table_member_offset = batched_flood_depth_table
+    long table_member_offset = batched_flood_depth_table_soa
         ? member_offset * (long)num_flood_levels : 0;
-    long table_cell_offset =
-        table_member_offset + catchment * (long)num_flood_levels;
     FloodStageResult stage = flood_stage_inline(
         total_storage, river_height, catchment_area,
         river_width, river_length,
-        args.flood_depth_table_ptr + table_cell_offset,
-        num_flood_levels, HAS_LEVEE);
+        args.flood_depth_table_soa_ptr + table_member_offset + catchment,
+        num_catchments, num_flood_levels, HAS_LEVEE);
 
 #ifndef HF_HP_ENABLED
     args.outgoing_storage_ptr[cell] = 0.0f;
@@ -351,12 +350,13 @@ long num_catchments = *args.num_catchments;
     float catchment_area = args.catchment_area_ptr[batched_catchment_area ? cell : catchment];
     float river_width = args.river_width_ptr[batched_river_width ? cell : catchment];
     float river_length = args.river_length_ptr[batched_river_length ? cell : catchment];
-    long table_row = (batched_flood_depth_table ? cell : catchment) * (long)num_flood_levels;
+    long table_member_offset = batched_flood_depth_table_soa
+        ? member_offset * (long)num_flood_levels : 0;
     FloodStageResult stage = flood_stage_inline(
         total_storage, river_height, catchment_area,
         river_width, river_length,
-        args.flood_depth_table_ptr + table_row,
-        num_flood_levels, HAS_LEVEE);
+        args.flood_depth_table_soa_ptr + table_member_offset + catchment,
+        num_catchments, num_flood_levels, HAS_LEVEE);
 
     args.river_storage_ptr[cell] = stage.river_storage;
     args.flood_storage_ptr[cell] = stage.flood_storage;
@@ -464,8 +464,8 @@ long num_catchments = *args.num_catchments;
     FloodStageResult stage = flood_stage_inline(
         total_storage, river_height, catchment_area,
         river_width, river_length,
-        args.flood_depth_table_ptr + cell * (long)num_flood_levels,
-        num_flood_levels, HAS_LEVEE);
+        args.flood_depth_table_soa_ptr + cell,
+        num_catchments, num_flood_levels, HAS_LEVEE);
 
     cmf_storage stage_storage = stage.river_storage + stage.flood_storage;
     if (non_levee) {

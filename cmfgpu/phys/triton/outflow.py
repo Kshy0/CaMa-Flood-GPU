@@ -53,7 +53,7 @@ def compute_outflow_kernel(
     river_depth_ptr,                        # *f32 river depth
     river_width_ptr,                        # *f32 river width
     river_length_ptr,                       # *f32 river length
-    river_height_ptr,                       # *f32 river bank height
+    river_bed_elevation_ptr,                # *f32 river bed elevation
     river_storage_ptr,                      # *f64 river storage
 
     # flood variables
@@ -106,21 +106,13 @@ def compute_outflow_kernel(
     river_depth = tl.load(river_depth_ptr + offs, mask=mask, other=0.0)
     river_width = tl.load(river_width_ptr + offs, mask=mask, other=1.0)
     river_length = tl.load(river_length_ptr + offs, mask=mask, other=1.0)
-    river_height = tl.load(river_height_ptr + offs, mask=mask, other=0.0)
+    river_elevation = tl.load(river_bed_elevation_ptr + offs, mask=mask, other=0.0)
     river_storage = tl.load(river_storage_ptr + offs, mask=mask, other=0.0)
 
-    # flood variables
-    flood_outflow = tl.load(flood_outflow_ptr + offs, mask=mask, other=0.0)
-    flood_manning = tl.load(flood_manning_ptr + offs, mask=mask, other=1.0)
-    flood_depth = tl.load(flood_depth_ptr + offs, mask=mask, other=0.0)
     catchment_elevation = tl.load(catchment_elevation_ptr + offs, mask=mask, other=0.0)
     downstream_distance = tl.load(downstream_distance_ptr + offs, mask=mask, other=1.0)
     flood_storage = tl.load(flood_storage_ptr + offs, mask=mask, other=0.0)
-
-    # cross section variables
     river_cross_section_depth = tl.load(river_cross_section_depth_ptr + offs, mask=mask, other=0.0)
-    flood_cross_section_depth = tl.load(flood_cross_section_depth_ptr + offs, mask=mask, other=0.0)
-    flood_cross_section_area = tl.load(flood_cross_section_area_ptr + offs, mask=mask, other=0.0)
 
     storage_sum = river_storage + flood_storage
     if HAS_LEVEE:
@@ -132,15 +124,12 @@ def compute_outflow_kernel(
     #----------------------------------------------------------------------
     # (2) Compute current river water surface elevation & downstream water surface elevation
     #----------------------------------------------------------------------
-    river_elevation = catchment_elevation - river_height
     water_surface_elevation = river_depth + river_elevation
     # Downstream water surface elevation
     river_depth_downstream = tl.load(river_depth_ptr + downstream_idx, mask=mask, other=0.0)
-    river_height_downstream = tl.load(river_height_ptr + downstream_idx, mask=mask, other=0.0)
-    catchment_elevation_downstream = tl.load(catchment_elevation_ptr + downstream_idx, mask=mask, other=0.0)
-    river_elevation_downstream = catchment_elevation_downstream - river_height_downstream
+    river_elevation_downstream = tl.load(river_bed_elevation_ptr + downstream_idx, mask=mask, other=0.0)
     water_surface_elevation_downstream = river_depth_downstream + river_elevation_downstream
-    
+
     water_surface_elevation_downstream = tl.where(is_river_mouth, catchment_elevation, water_surface_elevation_downstream)
     if HAS_SEA_LEVEL:
         sea_level_idx = tl.load(
@@ -157,7 +146,7 @@ def compute_outflow_kernel(
     max_water_surface_elevation = tl.maximum(
         water_surface_elevation, water_surface_elevation_downstream,
     )
-    
+
     #----------------------------------------------------------------------
     # (4) Longitudinal water surface slope & truncated flood slope
     #----------------------------------------------------------------------
@@ -188,6 +177,10 @@ def compute_outflow_kernel(
         flood_cross_section_surface - catchment_elevation,
         0.0
     )
+    flood_depth_pos = mask & (updated_flood_cross_section_depth > 0.0)
+    flood_cross_section_depth = tl.load(
+        flood_cross_section_depth_ptr + offs, mask=flood_depth_pos, other=0.0
+    )
     flood_semi_implicit_flow_depth = hm.at_least(
         hm.sqrt(updated_flood_cross_section_depth * flood_cross_section_depth),
         1e-6,
@@ -211,12 +204,10 @@ def compute_outflow_kernel(
 
     # Original river outflow (per unit width)
     unit_river_outflow = hm.divide(river_outflow, river_width)
-
     numerator_river = river_width * (
         unit_river_outflow + gravity * time_step 
         * river_semi_implicit_flow_depth * river_slope
     )
-    
     # Use hm.cbrt() instead of pow() for fractional depth power
     denominator_river = 1.0 + gravity * time_step * (river_manning * river_manning) * tl.abs(unit_river_outflow) \
                       * hm.divide(1.0, river_semi_implicit_flow_depth * river_semi_implicit_flow_depth * hm.cbrt(river_semi_implicit_flow_depth))
@@ -225,11 +216,17 @@ def compute_outflow_kernel(
     updated_river_outflow = tl.where(river_condition, updated_river_outflow, 0.0)
 
     #----------------------------------------------------------------------
-    # (8) Update flood outflow (skip block when no lane is flooded)
+    # (8) Update flood outflow (lazy-load flood arrays only when any lane is flooded)
     #----------------------------------------------------------------------
     flood_condition = (flood_semi_implicit_flow_depth > flow_threshold) & (updated_flood_cross_section_area > flow_threshold)
-    updated_flood_outflow = tl.zeros_like(flood_outflow)
-    if tl.sum((mask & flood_condition).to(tl.int32), 0) > 0:
+    updated_flood_outflow = tl.zeros_like(river_outflow)
+    active_flood = mask & flood_condition
+    if tl.sum(active_flood.to(tl.int32), 0) > 0:
+        flood_outflow = tl.load(flood_outflow_ptr + offs, mask=active_flood, other=0.0)
+        flood_manning = tl.load(flood_manning_ptr + offs, mask=active_flood, other=1.0)
+        flood_cross_section_area = tl.load(
+            flood_cross_section_area_ptr + offs, mask=active_flood, other=0.0
+        )
         flood_implicit_area = hm.at_least(hm.sqrt(
             updated_flood_cross_section_area * hm.at_least(flood_cross_section_area, 1e-6)
         ), 1e-6)
@@ -262,28 +259,34 @@ def compute_outflow_kernel(
     updated_flood_outflow = tl.where(is_river_mouth, updated_flood_outflow, updated_flood_outflow * limit_rate)
 
     #----------------------------------------------------------------------
-    # (9b) Kinematic wave override for upstream-of-dam cells.
-    #      Uses bed slope (catchment elevation gradient) instead of water-surface slope.
+    # (9b) Kinematic wave override for upstream-of-dam cells (skip on non-dam blocks)
     #----------------------------------------------------------------------
     if HAS_RESERVOIR:
         is_dam_up = tl.load(
             is_dam_upstream_ptr + offs, mask=mask, other=0,
         ) != 0
-        # Bed slope
-        bed_slope = hm.divide(catchment_elevation - catchment_elevation_downstream, downstream_distance)
-        bed_slope = hm.at_least(bed_slope, min_kinematic_slope)
-        # River kinematic: Q = W * n^{-1} * S^{0.5} * d^{5/3}
-        kin_riv_vel = hm.divide(1.0, river_manning) * hm.sqrt(bed_slope) * hm.cbrt(river_depth * river_depth)
-        # CaMa bounds the kinematic flows by the storage only (MIN), so a
-        # negative storage (negative runoff) gives a negative flow.
-        kin_riv = tl.minimum(river_width * river_depth * kin_riv_vel, hm.divide(river_storage, time_step))
-        # Flood kinematic: slope clamped to 0.005
-        bed_slope_f = hm.at_most(bed_slope, ROUTING_SLOPE_LIMIT)
-        kin_fld_vel = hm.divide(1.0, flood_manning) * hm.sqrt(bed_slope_f) * hm.cbrt(flood_depth * flood_depth)
-        kin_fld = tl.minimum(updated_flood_cross_section_area * kin_fld_vel, hm.divide(flood_storage, time_step))
-        # Override
-        updated_river_outflow = tl.where(is_dam_up, kin_riv, updated_river_outflow)
-        updated_flood_outflow = tl.where(is_dam_up, kin_fld, updated_flood_outflow)
+        dam_mask = mask & is_dam_up
+        if tl.sum(dam_mask.to(tl.int32), 0) > 0:
+            catchment_elevation_downstream = tl.load(
+                catchment_elevation_ptr + downstream_idx, mask=dam_mask, other=0.0
+            )
+            flood_manning_dam = tl.load(flood_manning_ptr + offs, mask=dam_mask, other=1.0)
+            flood_depth_dam = tl.load(flood_depth_ptr + offs, mask=dam_mask, other=0.0)
+            # Bed slope (catchment elevation gradient) instead of water-surface slope
+            bed_slope = hm.divide(catchment_elevation - catchment_elevation_downstream, downstream_distance)
+            bed_slope = hm.at_least(bed_slope, min_kinematic_slope)
+            # River kinematic: Q = W * n^{-1} * S^{0.5} * d^{5/3}
+            kin_riv_vel = hm.divide(1.0, river_manning) * hm.sqrt(bed_slope) * hm.cbrt(river_depth * river_depth)
+            # CaMa bounds the kinematic flows by the storage only (MIN), so a
+            # negative storage (negative runoff) gives a negative flow.
+            kin_riv = tl.minimum(river_width * river_depth * kin_riv_vel, hm.divide(river_storage, time_step))
+            # Flood kinematic: slope clamped to 0.005
+            bed_slope_f = hm.at_most(bed_slope, ROUTING_SLOPE_LIMIT)
+            kin_fld_vel = hm.divide(1.0, flood_manning_dam) * hm.sqrt(bed_slope_f) * hm.cbrt(flood_depth_dam * flood_depth_dam)
+            kin_fld = tl.minimum(updated_flood_cross_section_area * kin_fld_vel, hm.divide(flood_storage, time_step))
+            # Override
+            updated_river_outflow = tl.where(is_dam_up, kin_riv, updated_river_outflow)
+            updated_flood_outflow = tl.where(is_dam_up, kin_fld, updated_flood_outflow)
 
     #----------------------------------------------------------------------
     # (10) Store results - in-place update
@@ -398,7 +401,7 @@ def compute_outflow_batched_kernel(
     river_depth_ptr,                        # *f32 river depth
     river_width_ptr,                        # *f32 river width
     river_length_ptr,                       # *f32 river length
-    river_height_ptr,                       # *f32 river bank height
+    river_bed_elevation_ptr,                # *f32 river bed elevation
     river_storage_ptr,                      # *f64 river storage
 
     # flood variables
@@ -431,7 +434,7 @@ def compute_outflow_batched_kernel(
     batched_flood_manning: tl.constexpr,
     batched_river_width: tl.constexpr,
     batched_river_length: tl.constexpr,
-    batched_river_height: tl.constexpr,
+    batched_river_bed_elevation: tl.constexpr,
     batched_catchment_elevation: tl.constexpr,
     batched_downstream_distance: tl.constexpr,
     batched_sea_surface_elevation: tl.constexpr,
@@ -459,19 +462,14 @@ def compute_outflow_batched_kernel(
     downstream_idx = tl.load(downstream_idx_ptr + catchment_idx, mask=mask, other=0)
     is_river_mouth = downstream_idx == catchment_idx
 
-    # river variables
     river_outflow = tl.load(river_outflow_ptr + idx, mask=mask, other=0.0)
     river_manning = tl.load(river_manning_ptr + (idx if batched_river_manning else catchment_idx), mask=mask, other=1.0)
     river_depth = tl.load(river_depth_ptr + idx, mask=mask, other=0.0)
     river_width = tl.load(river_width_ptr + (idx if batched_river_width else catchment_idx), mask=mask, other=1.0)
     river_length = tl.load(river_length_ptr + (idx if batched_river_length else catchment_idx), mask=mask, other=1.0)
-    river_height = tl.load(river_height_ptr + (idx if batched_river_height else catchment_idx), mask=mask, other=0.0)
+    river_elevation = tl.load(river_bed_elevation_ptr + (idx if batched_river_bed_elevation else catchment_idx), mask=mask, other=0.0)
     river_storage = tl.load(river_storage_ptr + idx, mask=mask, other=0.0)
 
-    # flood variables
-    flood_outflow = tl.load(flood_outflow_ptr + idx, mask=mask, other=0.0)
-    flood_manning = tl.load(flood_manning_ptr + (idx if batched_flood_manning else catchment_idx), mask=mask, other=1.0)
-    flood_depth = tl.load(flood_depth_ptr + idx, mask=mask, other=0.0)
     catchment_elevation = tl.load(catchment_elevation_ptr + (idx if batched_catchment_elevation else catchment_idx), mask=mask, other=0.0)
     downstream_distance = tl.load(
         downstream_distance_ptr
@@ -480,11 +478,7 @@ def compute_outflow_batched_kernel(
         other=1.0,
     )
     flood_storage = tl.load(flood_storage_ptr + idx, mask=mask, other=0.0)
-
-    # cross section variables
     river_cross_section_depth = tl.load(river_cross_section_depth_ptr + idx, mask=mask, other=0.0)
-    flood_cross_section_depth = tl.load(flood_cross_section_depth_ptr + idx, mask=mask, other=0.0)
-    flood_cross_section_area = tl.load(flood_cross_section_area_ptr + idx, mask=mask, other=0.0)
 
     storage_sum = river_storage + flood_storage
     if HAS_LEVEE:
@@ -496,19 +490,19 @@ def compute_outflow_batched_kernel(
     #----------------------------------------------------------------------
     # (2) Compute current river water surface elevation & downstream water surface elevation
     #----------------------------------------------------------------------
-    river_elevation = catchment_elevation - river_height
     water_surface_elevation = river_depth + river_elevation
-    
-    # Downstream water surface elevation
     member_offset = (idx // num_catchments) * num_catchments
     downstream_idx_global = member_offset + downstream_idx
-    
+
+    # Downstream water surface elevation
     river_depth_downstream = tl.load(river_depth_ptr + downstream_idx_global, mask=mask, other=0.0)
-    river_height_downstream = tl.load(river_height_ptr + (downstream_idx_global if batched_river_height else downstream_idx), mask=mask, other=0.0)
-    catchment_elevation_downstream = tl.load(catchment_elevation_ptr + (downstream_idx_global if batched_catchment_elevation else downstream_idx), mask=mask, other=0.0)
-    river_elevation_downstream = catchment_elevation_downstream - river_height_downstream
+    river_elevation_downstream = tl.load(
+        river_bed_elevation_ptr + (downstream_idx_global if batched_river_bed_elevation else downstream_idx),
+        mask=mask,
+        other=0.0,
+    )
     water_surface_elevation_downstream = river_depth_downstream + river_elevation_downstream
-    
+
     water_surface_elevation_downstream = tl.where(is_river_mouth, catchment_elevation, water_surface_elevation_downstream)
     if HAS_SEA_LEVEL:
         sea_level_idx = tl.load(
@@ -529,7 +523,7 @@ def compute_outflow_batched_kernel(
     max_water_surface_elevation = tl.maximum(
         water_surface_elevation, water_surface_elevation_downstream,
     )
-    
+
     #----------------------------------------------------------------------
     # (4) Longitudinal water surface slope & truncated flood slope
     #----------------------------------------------------------------------
@@ -557,6 +551,10 @@ def compute_outflow_batched_kernel(
         flood_cross_section_surface - catchment_elevation,
         0.0
     )
+    flood_depth_pos = mask & (updated_flood_cross_section_depth > 0.0)
+    flood_cross_section_depth = tl.load(
+        flood_cross_section_depth_ptr + idx, mask=flood_depth_pos, other=0.0
+    )
     flood_semi_implicit_flow_depth = hm.at_least(
         hm.sqrt(updated_flood_cross_section_depth * flood_cross_section_depth),
         1e-6,
@@ -580,12 +578,10 @@ def compute_outflow_batched_kernel(
 
     # Original river outflow (per unit width)
     unit_river_outflow = hm.divide(river_outflow, river_width)
-
     numerator_river = river_width * (
         unit_river_outflow + gravity * time_step 
         * river_semi_implicit_flow_depth * river_slope
     )
-    
     # Use hm.cbrt() instead of pow() for fractional depth power
     denominator_river = 1.0 + gravity * time_step * (river_manning * river_manning) * tl.abs(unit_river_outflow) \
                       * hm.divide(1.0, river_semi_implicit_flow_depth * river_semi_implicit_flow_depth * hm.cbrt(river_semi_implicit_flow_depth))
@@ -597,8 +593,18 @@ def compute_outflow_batched_kernel(
     # (8) Update flood outflow (skip block when no lane is flooded)
     #----------------------------------------------------------------------
     flood_condition = (flood_semi_implicit_flow_depth > flow_threshold) & (updated_flood_cross_section_area > flow_threshold)
-    updated_flood_outflow = tl.zeros_like(flood_outflow)
-    if tl.sum((mask & flood_condition).to(tl.int32), 0) > 0:
+    updated_flood_outflow = tl.zeros_like(river_outflow)
+    active_flood = mask & flood_condition
+    if tl.sum(active_flood.to(tl.int32), 0) > 0:
+        flood_outflow = tl.load(flood_outflow_ptr + idx, mask=active_flood, other=0.0)
+        flood_manning = tl.load(
+            flood_manning_ptr + (idx if batched_flood_manning else catchment_idx),
+            mask=active_flood,
+            other=1.0,
+        )
+        flood_cross_section_area = tl.load(
+            flood_cross_section_area_ptr + idx, mask=active_flood, other=0.0
+        )
         flood_implicit_area = hm.at_least(hm.sqrt(
             updated_flood_cross_section_area * hm.at_least(flood_cross_section_area, 1e-6)
         ), 1e-6)
@@ -635,15 +641,28 @@ def compute_outflow_batched_kernel(
         is_dam_up = tl.load(
             is_dam_upstream_ptr + (member_offset if batched_is_dam_upstream else 0) + catchment_idx, mask=mask, other=0,
         ) != 0
-        bed_slope = hm.divide(catchment_elevation - catchment_elevation_downstream, downstream_distance)
-        bed_slope = hm.at_least(bed_slope, min_kinematic_slope)
-        kin_riv_vel = hm.divide(1.0, river_manning) * hm.sqrt(bed_slope) * hm.cbrt(river_depth * river_depth)
-        kin_riv = tl.minimum(river_width * river_depth * kin_riv_vel, hm.divide(river_storage, time_step))
-        bed_slope_f = hm.at_most(bed_slope, ROUTING_SLOPE_LIMIT)
-        kin_fld_vel = hm.divide(1.0, flood_manning) * hm.sqrt(bed_slope_f) * hm.cbrt(flood_depth * flood_depth)
-        kin_fld = tl.minimum(updated_flood_cross_section_area * kin_fld_vel, hm.divide(flood_storage, time_step))
-        updated_river_outflow = tl.where(is_dam_up, kin_riv, updated_river_outflow)
-        updated_flood_outflow = tl.where(is_dam_up, kin_fld, updated_flood_outflow)
+        dam_mask = mask & is_dam_up
+        if tl.sum(dam_mask.to(tl.int32), 0) > 0:
+            catchment_elevation_downstream = tl.load(
+                catchment_elevation_ptr + (downstream_idx_global if batched_catchment_elevation else downstream_idx),
+                mask=dam_mask,
+                other=0.0,
+            )
+            flood_manning_dam = tl.load(
+                flood_manning_ptr + (idx if batched_flood_manning else catchment_idx),
+                mask=dam_mask,
+                other=1.0,
+            )
+            flood_depth_dam = tl.load(flood_depth_ptr + idx, mask=dam_mask, other=0.0)
+            bed_slope = hm.divide(catchment_elevation - catchment_elevation_downstream, downstream_distance)
+            bed_slope = hm.at_least(bed_slope, min_kinematic_slope)
+            kin_riv_vel = hm.divide(1.0, river_manning) * hm.sqrt(bed_slope) * hm.cbrt(river_depth * river_depth)
+            kin_riv = tl.minimum(river_width * river_depth * kin_riv_vel, hm.divide(river_storage, time_step))
+            bed_slope_f = hm.at_most(bed_slope, ROUTING_SLOPE_LIMIT)
+            kin_fld_vel = hm.divide(1.0, flood_manning_dam) * hm.sqrt(bed_slope_f) * hm.cbrt(flood_depth_dam * flood_depth_dam)
+            kin_fld = tl.minimum(updated_flood_cross_section_area * kin_fld_vel, hm.divide(flood_storage, time_step))
+            updated_river_outflow = tl.where(is_dam_up, kin_riv, updated_river_outflow)
+            updated_flood_outflow = tl.where(is_dam_up, kin_fld, updated_flood_outflow)
 
     #----------------------------------------------------------------------
     # (10) Store results - in-place update

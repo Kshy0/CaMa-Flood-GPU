@@ -15,7 +15,7 @@ __device__ __forceinline__ void downscale_flood_depth(const A& a, long p)
     REAL depth = (REAL)0.0;
 
     if constexpr (HAS_LEVEE) {
-        if (a.pixel_is_protected_ptr[p]) {
+        if (__ldg(reinterpret_cast<const unsigned char*>(a.pixel_is_protected_ptr) + p)) {
             REAL levdph = __ldg(a.protected_depth_ptr + ci);
             if (levdph > flddif) {
                 depth = (levdph - flddif) + a.protected_depth_offset;
@@ -34,7 +34,8 @@ __device__ __forceinline__ void downscale_flood_depth(const A& a, long p)
     }
 
     if constexpr (!HAS_TRIBUTARY) {
-        if (a.permanent_water_depth > (REAL)0.0 && a.pixel_is_permanent_water_ptr[p]) {
+        if (a.permanent_water_depth > (REAL)0.0
+            && __ldg(reinterpret_cast<const unsigned char*>(a.pixel_is_permanent_water_ptr) + p)) {
             depth = fmax(a.permanent_water_depth, depth);
         }
     }
@@ -139,9 +140,12 @@ __device__ __forceinline__ void downscale_backwater_depth_members(A a, long b, l
 template <typename REAL, class A>
 __device__ __forceinline__ void downscale_permanent_water(const A& a, long p)
 {
-    if (a.permanent_water_depth > (REAL)0.0 && a.pixel_is_permanent_water_ptr[p]) {
-        a.pixel_flood_depth_ptr[p] = fmax(
-            a.permanent_water_depth, a.pixel_flood_depth_ptr[p]);
+    if (a.permanent_water_depth > (REAL)0.0
+        && __ldg(reinterpret_cast<const unsigned char*>(a.pixel_is_permanent_water_ptr) + p)) {
+        REAL cur = __ldg(a.pixel_flood_depth_ptr + p);
+        if (cur < a.permanent_water_depth) {
+            a.pixel_flood_depth_ptr[p] = a.permanent_water_depth;
+        }
     }
 }
 
@@ -170,7 +174,8 @@ __device__ __forceinline__ void downscale_flood_duration(const A& a, long p)
             a.flood_duration_table_ptr + (long)ci * a.num_duration_bins + bin_idx);
     }
 
-    if (a.permanent_water_duration > (REAL)0.0 && a.pixel_is_permanent_water_ptr[p]) {
+    if (a.permanent_water_duration > (REAL)0.0
+        && __ldg(reinterpret_cast<const unsigned char*>(a.pixel_is_permanent_water_ptr) + p)) {
         dur = fmax(a.permanent_water_duration, dur);
     }
 

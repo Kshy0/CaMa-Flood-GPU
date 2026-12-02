@@ -58,8 +58,6 @@ long num_catchments = *args.num_catchments;
     float river_outflow = args.river_outflow_ptr[cell];
     float river_depth = args.river_depth_ptr[cell];
     cmf_storage river_storage_hp = args.river_storage_ptr[cell];
-    float flood_outflow = args.flood_outflow_ptr[cell];
-    float flood_depth = args.flood_depth_ptr[cell];
     cmf_storage flood_storage_hp = args.flood_storage_ptr[cell];
     float flood_storage = float(flood_storage_hp);
     cmf_storage total_storage_hp = (flood_storage == 0.0f)
@@ -72,36 +70,29 @@ long num_catchments = *args.num_catchments;
     }
     float total_storage = float(total_storage_hp);
     float river_xs_depth = args.river_cross_section_depth_ptr[cell];
-    float flood_xs_depth = args.flood_cross_section_depth_ptr[cell];
-    float flood_xs_area = args.flood_cross_section_area_ptr[cell];
 
     long river_manning_idx = batched_river_manning ? cell : catchment;
     long flood_manning_idx = batched_flood_manning ? cell : catchment;
     long river_width_idx = batched_river_width ? cell : catchment;
     long river_length_idx = batched_river_length ? cell : catchment;
-    long river_height_idx = batched_river_height ? cell : catchment;
+    long river_bed_idx = batched_river_bed_elevation ? cell : catchment;
     long elevation_idx = batched_catchment_elevation ? cell : catchment;
     float river_manning = args.river_manning_ptr[river_manning_idx];
-    float flood_manning = args.flood_manning_ptr[flood_manning_idx];
     float river_width = args.river_width_ptr[river_width_idx];
     float river_length = args.river_length_ptr[river_length_idx];
-    float river_height = args.river_height_ptr[river_height_idx];
+    float river_elevation = args.river_bed_elevation_ptr[river_bed_idx];
     float catchment_elevation = args.catchment_elevation_ptr[elevation_idx];
     long downstream_distance_idx = batched_downstream_distance
         ? cell : catchment;
     float downstream_distance =
         args.downstream_distance_ptr[downstream_distance_idx];
 
-    float river_elevation = catchment_elevation - river_height;
     float water_surface = river_depth + river_elevation;
 
-    long downstream_height_idx = batched_river_height
-        ? downstream_cell : (long)downstream;
-    long downstream_elevation_idx = batched_catchment_elevation
+    long downstream_bed_idx = batched_river_bed_elevation
         ? downstream_cell : (long)downstream;
     float downstream_river_elevation =
-        args.catchment_elevation_ptr[downstream_elevation_idx]
-        - args.river_height_ptr[downstream_height_idx];
+        args.river_bed_elevation_ptr[downstream_bed_idx];
     float downstream_surface =
         args.river_depth_ptr[downstream_cell] + downstream_river_elevation;
     float effective_downstream_surface = is_mouth
@@ -130,7 +121,7 @@ long num_catchments = *args.num_catchments;
     float updated_flood_xs =
         max(flood_cross_section_surface - catchment_elevation, 0.0f);
     float flood_flow_depth = updated_flood_xs > 0.0f
-        ? max(cmf_sqrt(updated_flood_xs * flood_xs_depth), 1e-6f) : 1e-6f;
+        ? max(cmf_sqrt(updated_flood_xs * args.flood_cross_section_depth_ptr[cell]), 1e-6f) : 1e-6f;
     float flood_area_base = flood_storage != 0.0f
         ? cmf_div(flood_storage, river_length) : 0.0f;
     // HF-UPSTREAM-FIX[CMF-01]: Do not double-subtract above-channel area from floodplain cross-section
@@ -156,6 +147,9 @@ long num_catchments = *args.num_catchments;
         flood_flow_depth > 1e-5f && updated_flood_area > 1e-5f;
     float updated_flood_outflow = 0.0f;
     if (flood_active) {
+        float flood_outflow = args.flood_outflow_ptr[cell];
+        float flood_manning = args.flood_manning_ptr[flood_manning_idx];
+        float flood_xs_area = args.flood_cross_section_area_ptr[cell];
         float implicit_area = max(
             cmf_sqrt(updated_flood_area * max(flood_xs_area, 1e-6f)), 1e-6f);
         float flood_numerator = flood_outflow
@@ -186,8 +180,12 @@ long num_catchments = *args.num_catchments;
 
     if (HAS_RESERVOIR && args.is_dam_upstream_ptr[batched_is_dam_upstream ? (long)i : catchment] != 0) {
         float river_storage = float(river_storage_hp);
+        long downstream_elevation_idx = batched_catchment_elevation
+            ? downstream_cell : (long)downstream;
         float downstream_elevation =
             args.catchment_elevation_ptr[downstream_elevation_idx];
+        float flood_manning = args.flood_manning_ptr[flood_manning_idx];
+        float flood_depth = args.flood_depth_ptr[cell];
         float bed_slope = max(
             cmf_div(catchment_elevation - downstream_elevation, downstream_distance),
             min_kinematic_slope);

@@ -205,13 +205,28 @@ class BaseModule(AbstractModule):
     # --------------------------------------------------------------------- #
     # Lookup tables (dependent on num_flood_levels)
     # --------------------------------------------------------------------- #
+    # Kernels, stage diagnostics and derived levee thresholds read the
+    # level-major copy below, so this catchment-major input moves to the CPU
+    # after initialization; it stays changeable as a parameter.
     flood_depth_table: torch.Tensor = BaseField(
         description="Lookup table: flood depth vs. fraction of catchment area flooded",
         units="m",
         shape=("num_catchments", "num_flood_levels"),
         category="param",
+        mode="cpu",
         ge=0,
     )
+
+    @computed_base_field(
+        description="Level-major floodplain depth lookup table (runtime copy of flood_depth_table)",
+        units="m",
+        shape=("num_flood_levels", "num_catchments"),
+        dim_coords=None,
+        category="derived_param",
+        output="disabled",
+    )
+    def flood_depth_table_soa(self) -> torch.Tensor:
+        return self.flood_depth_table.to(self.device).transpose(-2, -1).contiguous()
 
     # --------------------------------------------------------------------- #
     # State variables (initialised to 0 where not supplied)
@@ -308,6 +323,15 @@ class BaseModule(AbstractModule):
     # Computed tensor fields
     # ------------------------------------------------------------------ #
     downstream_idx = ReferenceIndexField("downstream_id")
+
+    @computed_base_field(
+        description="River channel bed elevation above mean sea level",
+        units="m",
+        category="derived_param",
+        output="disabled",
+    )
+    def river_bed_elevation(self) -> torch.Tensor:
+        return self.catchment_elevation - self.river_height
 
     @computed_base_field(
         description="Total water storage per catchment",

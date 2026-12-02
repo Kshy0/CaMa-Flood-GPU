@@ -47,8 +47,7 @@ __device__ __forceinline__ void k_bif_outflow_cell(
     const REAL* __restrict__ width, const REAL* __restrict__ length,
     const REAL* __restrict__ elevation, REAL* __restrict__ cs_depth,
     const REAL* __restrict__ river_depth,
-    const REAL* __restrict__ river_height,
-    const REAL* __restrict__ catchment_elevation,
+    const REAL* __restrict__ river_bed_elevation,
     const STO* __restrict__ river_storage,
     const STO* __restrict__ flood_storage,
     STO* __restrict__ outgoing_storage,
@@ -56,15 +55,14 @@ __device__ __forceinline__ void k_bif_outflow_cell(
 {
     REAL time_step = __ldg(time_step_ptr);
 
-    int ci = cat_idx[t];
-    int di = dn_idx[t];
+    int ci = __ldg(cat_idx + t);
+    int di = __ldg(dn_idx + t);
     REAL blen = __ldg(length + t);
 
-    // D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT.
-    REAL wse_c = __ldg(river_depth + ci)
-        + (__ldg(catchment_elevation + ci) - __ldg(river_height + ci));
-    REAL wse_d = __ldg(river_depth + di)
-        + (__ldg(catchment_elevation + di) - __ldg(river_height + di));
+    // D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT
+    // precomputed as river_bed_elevation.
+    REAL wse_c = __ldg(river_depth + ci) + __ldg(river_bed_elevation + ci);
+    REAL wse_d = __ldg(river_depth + di) + __ldg(river_bed_elevation + di);
     REAL max_wse = fmax(wse_c, wse_d);
 
     REAL slope = (wse_c - wse_d) / blen;
@@ -85,13 +83,13 @@ __device__ __forceinline__ void k_bif_outflow_cell(
             REAL upd_o = (REAL)0;
             if (lv < num_levels) {
                 long li = t * (long)num_levels + lv;
-                REAL man = __ldg(manning + li);
-                REAL csd = __ldg(cs_depth + li);
                 REAL elv = closed ? (REAL)CMF_DISABLED_BIFURCATION_ELEVATION : __ldg(elevation + li);
                 REAL upd_csd = fmax(max_wse - elv, (REAL)0);
                 if (upd_csd > (REAL)0) {
+                    REAL csd = __ldg(cs_depth + li);
                     REAL sifd = sqrt(upd_csd * fmax(csd, (REAL)0.01));
                     if (sifd > (REAL)1e-5) {
+                        REAL man = __ldg(manning + li);
                         REAL w = __ldg(width + li);
                         REAL o = outflow[li];
                         REAL unit_o = o / w;
@@ -109,14 +107,14 @@ __device__ __forceinline__ void k_bif_outflow_cell(
     } else {
         for (int lv = 0; lv < num_levels; ++lv) {
             long li = t * (long)num_levels + lv;
-            REAL man = __ldg(manning + li);
-            REAL csd = __ldg(cs_depth + li);
             REAL elv = closed ? (REAL)CMF_DISABLED_BIFURCATION_ELEVATION : __ldg(elevation + li);
             REAL upd_csd = fmax(max_wse - elv, (REAL)0);
             REAL upd_o = (REAL)0;
             if (upd_csd > (REAL)0) {
+                REAL csd = __ldg(cs_depth + li);
                 REAL sifd = sqrt(upd_csd * fmax(csd, (REAL)0.01));
                 if (sifd > (REAL)1e-5) {
+                    REAL man = __ldg(manning + li);
                     REAL w = __ldg(width + li);
                     REAL o = outflow[li];
                     REAL unit_o = o / w;
@@ -174,8 +172,8 @@ __device__ __forceinline__ void bif_outflow(const A& a, long t)
         a.bifurcation_catchment_idx_ptr, a.bifurcation_downstream_idx_ptr,
         a.bifurcation_manning_ptr, a.bifurcation_outflow_ptr, a.bifurcation_width_ptr,
         a.bifurcation_length_ptr, a.bifurcation_elevation_ptr,
-        a.bifurcation_cross_section_depth_ptr, a.river_depth_ptr, a.river_height_ptr,
-        a.catchment_elevation_ptr, a.river_storage_ptr, a.flood_storage_ptr,
+        a.bifurcation_cross_section_depth_ptr, a.river_depth_ptr,
+        a.river_bed_elevation_ptr, a.river_storage_ptr, a.flood_storage_ptr,
         a.outgoing_storage_ptr, a.gravity, a.time_step_ptr, a.num_bifurcation_levels,
         cmf_bifurcation_closed<HAS_RESERVOIR>(a, t), t);
 }
@@ -210,7 +208,6 @@ __device__ __forceinline__ void bif_outflow_members(A a, long t, long member)
     if (a.batched_bifurcation_width) a.bifurcation_width_ptr += level_offset;
     if (a.batched_bifurcation_length) a.bifurcation_length_ptr += path_offset;
     if (a.batched_bifurcation_elevation) a.bifurcation_elevation_ptr += level_offset;
-    if (a.batched_river_height) a.river_height_ptr += member_offset;
-    if (a.batched_catchment_elevation) a.catchment_elevation_ptr += member_offset;
+    if (a.batched_river_bed_elevation) a.river_bed_elevation_ptr += member_offset;
     bif_outflow<REAL, STO, HAS_RESERVOIR>(a, t);
 }

@@ -27,6 +27,18 @@ if TYPE_CHECKING:
     from cmfgpu.modules.levee import LeveeModule
 
 
+def _depth_table(base) -> torch.Tensor:
+    """Catchment-major flood depth table on the stage device.
+
+    The input table moves to the CPU after initialization; the device-resident
+    level-major copy is then read through a transposed view.
+    """
+    table = getattr(base, "flood_depth_table_soa", None)
+    if table is not None:
+        return table.transpose(-2, -1)
+    return base.flood_depth_table
+
+
 def _stage_storage(value: torch.Tensor) -> torch.Tensor:
     # Temporary workaround: encoded MPS hpfloat does not support all of the
     # mixed comparisons, minimum and clamp operations used during initialization.
@@ -63,7 +75,7 @@ def flood_stage(base: BaseModule) -> None:
         total_storage = total_storage + _stage_storage(base.protected_storage)
     river_height, river_width = base.river_height, base.river_width
     river_length, catchment_area = base.river_length, base.catchment_area
-    flood_depth_table = base.flood_depth_table
+    flood_depth_table = _depth_table(base)
     compute = river_height.dtype
     total = total_storage.to(compute)
     stage_total = total if has_levee else total_storage
@@ -151,7 +163,7 @@ def flood_stage(base: BaseModule) -> None:
 def levee_stage(levee: LeveeModule) -> None:
     """Repartition the levee cells of a ``has_levee`` default stage."""
     base = levee.base
-    flood_depth_table = base.flood_depth_table
+    flood_depth_table = _depth_table(base)
     idx = levee.levee_catchment_idx.long()
 
     def at_levees(value: torch.Tensor) -> torch.Tensor:

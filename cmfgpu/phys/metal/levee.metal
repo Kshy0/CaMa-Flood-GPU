@@ -14,7 +14,6 @@ static inline LeveeStageResult levee_stage_inline(
     float river_depth,
     float flood_depth,
     float flood_fraction,
-    float river_height,
     float catchment_area,
     float river_width,
     float river_length,
@@ -22,6 +21,7 @@ static inline LeveeStageResult levee_stage_inline(
     float levee_crown_height,
     float levee_fraction,
     device const float* flood_depth_table,
+    long flood_depth_level_stride,
     int num_flood_levels,
     float maximum_river_storage,
     float levee_base_storage,
@@ -40,8 +40,9 @@ static inline LeveeStageResult levee_stage_inline(
 
     cmf_storage total_storage_hp = river_storage + flood_storage;
     float total_storage = float(total_storage_hp);
-    // Case 0, water only in the river channel: the default stage stands.
-    if (!(total_storage > maximum_river_storage)) return result;
+    // Case 0, water only in the river channel, and Case 1, below the levee
+    // base: the default stage stands and the protected side is dry.
+    if (!(total_storage > maximum_river_storage) || (total_storage < levee_base_storage)) return result;
 
     levee_crown_height = max(levee_crown_height, levee_base_height);
     float width_increment =
@@ -68,7 +69,7 @@ static inline LeveeStageResult levee_stage_inline(
 
     // Dynamic partition search is needed only for cases 3 and 4.
     for (int level = 0; (case3 || case4) && level < num_flood_levels; ++level) {
-        float depth = flood_depth_table[level];
+        float depth = flood_depth_table[(long)level * flood_depth_level_stride];
         float height_increment = depth - previous_height;
         float middle_width = previous_width + 0.5f * width_increment;
         float storage_increment =
@@ -265,7 +266,7 @@ static inline float levee_bifurcation_outflow_inline(
     device float* bifurcation_cross_section_depth_ptr,
     device const float* river_depth_ptr,
     device const float* protected_depth_ptr,
-    device const float* river_height_ptr,
+    device const float* river_bed_elevation_ptr,
     device const float* catchment_elevation_ptr,
     device const uchar* is_levee_ptr,
     device const cmf_storage* river_storage_ptr,
@@ -280,7 +281,7 @@ static inline float levee_bifurcation_outflow_inline(
     bool batched_bifurcation_width,
     bool batched_bifurcation_length,
     bool batched_bifurcation_elevation,
-    bool batched_river_height,
+    bool batched_river_bed_elevation,
     bool batched_catchment_elevation,
     device const uchar* is_dam_related_ptr,
     bool has_reservoir
@@ -298,32 +299,28 @@ static inline float levee_bifurcation_outflow_inline(
     long length_idx = batched_bifurcation_length
         ? path_offset + path : path;
     float length = bifurcation_length_ptr[length_idx];
-    long catchment_height_idx = batched_river_height
+    long catchment_bed_idx = batched_river_bed_elevation
         ? catchment_cell : (long)catchment;
-    long downstream_height_idx = batched_river_height
+    long downstream_bed_idx = batched_river_bed_elevation
         ? downstream_cell : (long)downstream;
     long catchment_elevation_idx = batched_catchment_elevation
         ? catchment_cell : (long)catchment;
     long downstream_elevation_idx = batched_catchment_elevation
         ? downstream_cell : (long)downstream;
-    float catchment_elevation =
-        catchment_elevation_ptr[catchment_elevation_idx];
-    float downstream_elevation =
-        catchment_elevation_ptr[downstream_elevation_idx];
-    // D2SFCELV = D2RIVELV + D2RIVDPH with D2RIVELV = D2ELEVTN - D2RIVHGT.
+    // D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT
+    // precomputed as river_bed_elevation.
     float water_surface = river_depth_ptr[catchment_cell]
-        + (catchment_elevation - river_height_ptr[catchment_height_idx]);
+        + river_bed_elevation_ptr[catchment_bed_idx];
     float downstream_surface = river_depth_ptr[downstream_cell]
-        + (downstream_elevation
-            - river_height_ptr[downstream_height_idx]);
+        + river_bed_elevation_ptr[downstream_bed_idx];
     float protected_surface = is_levee_ptr[catchment]
         ? min(
-            catchment_elevation + protected_depth_ptr[catchment_cell],
+            catchment_elevation_ptr[catchment_elevation_idx] + protected_depth_ptr[catchment_cell],
             water_surface)
         : water_surface;
     float downstream_protected_surface = is_levee_ptr[downstream]
         ? min(
-            downstream_elevation + protected_depth_ptr[downstream_cell],
+            catchment_elevation_ptr[downstream_elevation_idx] + protected_depth_ptr[downstream_cell],
             downstream_surface)
         : downstream_surface;
     float maximum_river_surface = max(water_surface, downstream_surface);
@@ -343,19 +340,26 @@ static inline float levee_bifurcation_outflow_inline(
     for (int level = 0; level < num_bifurcation_levels; ++level) {
         long local_level = path_level + level;
         long state_level = level_offset + local_level;
-        BifurcationLevelResult result = bifurcation_level_inline(
-            bifurcation_outflow_ptr[state_level],
-            bifurcation_cross_section_depth_ptr[state_level],
-            level == 0 ? maximum_river_surface : maximum_protected_surface,
-            closed ? CMF_DISABLED_BIFURCATION_ELEVATION
-                   : bifurcation_elevation_ptr[elevation_offset + local_level],
-            bifurcation_width_ptr[width_offset + local_level],
-            bifurcation_manning_ptr[manning_offset + local_level],
-            slope, gravity, time_step, level == 0);
-        bifurcation_cross_section_depth_ptr[state_level] =
-            result.cross_section_depth;
-        bifurcation_outflow_ptr[state_level] = result.outflow;
-        total_outflow += result.outflow;
+        float elev = closed ? CMF_DISABLED_BIFURCATION_ELEVATION
+                            : bifurcation_elevation_ptr[elevation_offset + local_level];
+        float max_surf = level == 0 ? maximum_river_surface : maximum_protected_surface;
+        float upd_csd = max(max_surf - elev, 0.0f);
+        float upd_out = 0.0f;
+        if (upd_csd > 0.0f) {
+            float prev_csd = level == 0 ? bifurcation_cross_section_depth_ptr[state_level] : upd_csd;
+            BifurcationLevelResult result = bifurcation_level_inline(
+                bifurcation_outflow_ptr[state_level],
+                prev_csd,
+                max_surf,
+                elev,
+                bifurcation_width_ptr[width_offset + local_level],
+                bifurcation_manning_ptr[manning_offset + local_level],
+                slope, gravity, time_step, level == 0);
+            upd_out = result.outflow;
+        }
+        bifurcation_cross_section_depth_ptr[state_level] = upd_csd;
+        bifurcation_outflow_ptr[state_level] = upd_out;
+        total_outflow += upd_out;
     }
 
     // CaMa-Flood LEVEE_OPT_PTHOUT limits a path only when its flow sum is non-zero.
@@ -399,11 +403,20 @@ long num_levees = *args.num_levees;
     int local_catchment = args.levee_catchment_idx_ptr[levee];
     long catchment = catchment_offset + local_catchment;
 
+    cmf_storage r_sto_hp = args.river_storage_ptr[catchment];
+    cmf_storage f_sto_hp = args.flood_storage_ptr[catchment];
+    float total_sto = float(r_sto_hp + f_sto_hp);
+    float max_riv_sto = args.levee_river_max_storage_ptr[levee_offset + levee];
+    float base_sto = args.levee_base_storage_ptr[levee_offset + levee];
+    if (!(total_sto > max_riv_sto) || (total_sto < base_sto)) {
+        args.protected_storage_ptr[catchment] = 0.0f;
+        args.protected_depth_ptr[catchment] = 0.0f;
+        return;
+    }
+
     long river_length_idx = batched_river_length
         ? catchment : local_catchment;
     long river_width_idx = batched_river_width
-        ? catchment : local_catchment;
-    long river_height_idx = batched_river_height
         ? catchment : local_catchment;
     long catchment_area_idx = batched_catchment_area
         ? catchment : local_catchment;
@@ -413,27 +426,25 @@ long num_levees = *args.num_levees;
         ? levee_offset + levee : levee;
     long levee_base_idx = batched_levee_base_height
         ? levee_offset + levee : levee;
-    long table_member_offset = batched_flood_depth_table
+    long table_member_offset = batched_flood_depth_table_soa
         ? catchment_offset * (long)num_flood_levels : 0;
-    long table_offset = table_member_offset
-        + (long)local_catchment * (long)num_flood_levels;
+    long table_offset = table_member_offset + (long)local_catchment;
 
     LeveeStageResult result = levee_stage_inline(
-        args.river_storage_ptr[catchment],
-        args.flood_storage_ptr[catchment],
+        r_sto_hp,
+        f_sto_hp,
         args.river_depth_ptr[catchment],
         args.flood_depth_ptr[catchment],
         args.flood_fraction_ptr[catchment],
-        args.river_height_ptr[river_height_idx],
         args.catchment_area_ptr[catchment_area_idx],
         args.river_width_ptr[river_width_idx],
         args.river_length_ptr[river_length_idx],
         args.levee_base_height_ptr[levee_base_idx],
         args.levee_crown_height_ptr[levee_crown_idx],
         args.levee_fraction_ptr[levee_fraction_idx],
-        args.flood_depth_table_ptr + table_offset,
-        num_flood_levels, args.levee_river_max_storage_ptr[levee_offset + levee],
-        args.levee_base_storage_ptr[levee_offset + levee],
+        args.flood_depth_table_soa_ptr + table_offset,
+        *args.num_catchments, num_flood_levels, max_riv_sto,
+        base_sto,
         args.levee_top_storage_ptr[levee_offset + levee],
         args.levee_fill_storage_ptr[levee_offset + levee],
         args.levee_layer_top_storage_ptr[levee_offset + levee]);
@@ -464,25 +475,24 @@ long num_levees = *args.num_levees;
 
     long levee = (long)i;
     int catchment = args.levee_catchment_idx_ptr[levee];
-    cmf_storage total_storage = args.river_storage_ptr[catchment]
-        + args.flood_storage_ptr[catchment];
+    cmf_storage r_sto_hp = args.river_storage_ptr[catchment];
+    cmf_storage f_sto_hp = args.flood_storage_ptr[catchment];
+    cmf_storage total_storage = r_sto_hp + f_sto_hp;
     float catchment_area = args.catchment_area_ptr[catchment];
     LeveeStageResult result = levee_stage_inline(
-        args.river_storage_ptr[catchment],
-        args.flood_storage_ptr[catchment],
+        r_sto_hp,
+        f_sto_hp,
         args.river_depth_ptr[catchment],
         args.flood_depth_ptr[catchment],
         args.flood_fraction_ptr[catchment],
-        args.river_height_ptr[catchment],
         catchment_area,
         args.river_width_ptr[catchment],
         args.river_length_ptr[catchment],
         args.levee_base_height_ptr[levee],
         args.levee_crown_height_ptr[levee],
         args.levee_fraction_ptr[levee],
-        args.flood_depth_table_ptr
-            + (long)catchment * (long)num_flood_levels,
-        num_flood_levels, args.levee_river_max_storage_ptr[levee],
+        args.flood_depth_table_soa_ptr + (long)catchment,
+        *args.num_catchments, num_flood_levels, args.levee_river_max_storage_ptr[levee],
         args.levee_base_storage_ptr[levee],
         args.levee_top_storage_ptr[levee],
         args.levee_fill_storage_ptr[levee],
@@ -544,7 +554,7 @@ long num_levees = *args.num_levees;
         args.bifurcation_cross_section_depth_ptr,
         args.river_depth_ptr,
         args.protected_depth_ptr,
-        args.river_height_ptr,
+        args.river_bed_elevation_ptr,
         args.catchment_elevation_ptr,
         args.is_levee_ptr,
         args.river_storage_ptr,
@@ -559,7 +569,7 @@ long num_levees = *args.num_levees;
         batched_bifurcation_width,
         batched_bifurcation_length,
         batched_bifurcation_elevation,
-        batched_river_height,
+        batched_river_bed_elevation,
         batched_catchment_elevation,
         args.is_dam_related_ptr + (batched_is_dam_related ? member * num_catchments : 0),
         HAS_RESERVOIR);

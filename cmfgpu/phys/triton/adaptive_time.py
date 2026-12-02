@@ -46,7 +46,9 @@ def compute_adaptive_time_step_kernel(
     n_steps = hm.to_index(n_steps_float)
     n_steps = tl.where(mask, n_steps, 1)
 
-    tl.atomic_max(max_sub_steps_ptr, tl.max(n_steps))
+    block_max = tl.max(n_steps)
+    cur_max = tl.load(max_sub_steps_ptr)
+    tl.atomic_max(max_sub_steps_ptr, block_max, mask=(block_max > cur_max), sem="relaxed")
 
 
 @triton.jit
@@ -100,4 +102,6 @@ def compute_adaptive_time_step_batched_kernel(
     n_steps = hm.to_index(n_steps_float)
     n_steps = tl.where(mask, n_steps, 1)
 
-    tl.atomic_max(max_sub_steps_ptr, tl.max(n_steps))
+    block_max = tl.max(n_steps)
+    cur_max = tl.load(max_sub_steps_ptr)
+    tl.atomic_max(max_sub_steps_ptr, block_max, mask=(block_max > cur_max), sem="relaxed")

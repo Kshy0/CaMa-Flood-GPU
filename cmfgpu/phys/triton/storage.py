@@ -76,7 +76,7 @@ def compute_flood_stage_kernel(
     flood_fraction_ptr,          # *f32: Flood fraction (in/out)
     # Reference/lookup table pointers
     river_height_ptr,            # *f32: River height
-    flood_depth_table_ptr,       # *f32: Lookup table - flood depth
+    flood_depth_table_soa_ptr,   # *f32: Level-major lookup table (num_flood_levels, num_catchments)
     catchment_area_ptr,         # *f32: Catchment area
     river_width_ptr,             # *f32: River width
     river_length_ptr,            # *f32: River length
@@ -136,13 +136,10 @@ def compute_flood_stage_kernel(
 
     # ---- 2. Flood stage computation ----
     river_height        = tl.load(river_height_ptr        + offs, mask=mask)
-    catchment_area      = tl.load(catchment_area_ptr      + offs, mask=mask)
     river_width         = tl.load(river_width_ptr         + offs, mask=mask)
     river_length        = tl.load(river_length_ptr        + offs, mask=mask)
     
     river_max_storage = river_length * river_width * river_height
-    catchment_width = hm.divide(catchment_area, river_length)
-    width_increment = hm.divide(catchment_width, num_flood_levels)
 
     # Determine flood level by scanning the storage table in FP32 (monotone
     # under round-to-nearest-even); any exact FP32 tie across all 11 levels
@@ -154,6 +151,9 @@ def compute_flood_stage_kernel(
     else:
         any_work = mask & is_wet
     if num_catchments < 1024 or tl.sum(any_work.to(tl.int32), 0) > 0:
+        catchment_area = tl.load(catchment_area_ptr + offs, mask=any_work, other=1.0)
+        catchment_width = hm.divide(catchment_area, river_length)
+        width_increment = hm.divide(catchment_width, num_flood_levels)
         level = tl.where(is_wet, 0, -1)
     
         S_accum = river_max_storage
@@ -165,7 +165,7 @@ def compute_flood_stage_kernel(
         next_flood_depth = 0.0
     
         for i in tl.static_range(num_flood_levels):
-            H_curr = tl.load(flood_depth_table_ptr + offs * num_flood_levels + i, mask=mask)
+            H_curr = tl.load(flood_depth_table_soa_ptr + i * num_catchments + offs, mask=any_work, other=0.0)
             W_curr = river_width + (i + 1) * width_increment
             dS = river_length * 0.5 * (prev_W + W_curr) * (H_curr - prev_H)
             S_curr = S_accum + dS
@@ -174,7 +174,7 @@ def compute_flood_stage_kernel(
         
             is_above = total_storage > S_curr
             if not HAS_LEVEE and stage_total.dtype != total_storage.dtype:
-                any_tie = any_tie | (mask & (total_storage == S_curr))
+                any_tie = any_tie | (any_work & (total_storage == S_curr))
             level += tl.where(is_above, 1, 0)
             prev_total_storage = tl.where(is_above, S_curr, prev_total_storage)
             prev_flood_depth = tl.where(is_above, H_curr, prev_flood_depth)
@@ -193,7 +193,7 @@ def compute_flood_stage_kernel(
                 prev_flood_depth = 0.0
                 next_flood_depth = 0.0
                 for i in tl.static_range(num_flood_levels):
-                    H_curr = tl.load(flood_depth_table_ptr + offs * num_flood_levels + i, mask=mask)
+                    H_curr = tl.load(flood_depth_table_soa_ptr + i * num_catchments + offs, mask=any_work, other=0.0)
                     W_curr = river_width + (i + 1) * width_increment
                     dS = river_length * 0.5 * (prev_W + W_curr) * (H_curr - prev_H)
                     S_curr = S_accum + dS
@@ -300,7 +300,7 @@ def compute_flood_stage_log_kernel(
     flood_fraction_ptr,          # *f32: Flood fraction (in/out)
     # Reference/lookup table pointers
     river_height_ptr,            # *f32: River height
-    flood_depth_table_ptr,       # *f32: Lookup table - flood depth
+    flood_depth_table_soa_ptr,   # *f32: Level-major lookup table (num_flood_levels, num_catchments)
     catchment_area_ptr,         # *f32: Catchment area
     river_width_ptr,             # *f32: River width
     river_length_ptr,            # *f32: River length
@@ -362,10 +362,6 @@ def compute_flood_stage_log_kernel(
     if HAS_BIFURCATION:
         global_bifurcation_outflow = tl.load(global_bifurcation_outflow_ptr + offs, mask=mask, other=0.0)
     total_stage_pre = river_storage + flood_storage + protected_storage
-    tl.atomic_add(
-        total_storage_pre_sum_ptr + current_step,
-        tl.sum(tl.where(mask, total_stage_pre, 0.0)) * 1e-9,
-    )
 
     river_inflow = hm.to_compute(river_inflow, river_outflow)
     flood_inflow = hm.to_compute(flood_inflow, river_outflow)
@@ -379,26 +375,73 @@ def compute_flood_stage_log_kernel(
         runoff, inflow, tl.load(flood_fraction_ptr + offs, mask=mask, other=0.0),
         time_step, HAS_BIFURCATION, HAS_INFLOW, HAS_LEVEE,
     )
-    tl.atomic_add(total_storage_next_sum_ptr + current_step, tl.sum(tl.where(mask, total_storage_hp, 0)) * 1e-9)
-    tl.atomic_add(total_storage_new_sum_ptr + current_step, tl.sum(tl.where(mask, total_storage_hp, 0)) * 1e-9)
-    tl.atomic_add(total_inflow_sum_ptr + current_step, tl.sum(tl.where(mask, (river_inflow + flood_inflow + inflow) * time_step, 0)) * 1e-9)
-    tl.atomic_add(total_outflow_sum_ptr + current_step, tl.sum(tl.where(mask, (river_outflow + flood_outflow) * time_step, 0)) * 1e-9)
-    tl.atomic_add(total_inflow_error_sum_ptr + current_step, tl.sum(tl.where(mask, total_stage_pre - total_storage_hp + (river_inflow + flood_inflow + runoff + inflow - river_outflow - flood_outflow - (global_bifurcation_outflow if HAS_BIFURCATION else 0.0)) * time_step, 0)) * 1e-9)
+    sum_dtype = total_storage_pre_sum_ptr.dtype.element_ty
+    v_pre = tl.where(mask, total_stage_pre.to(sum_dtype) * 1e-9, 0.0)
+    v_nxt = tl.where(mask, total_storage_hp.to(sum_dtype) * 1e-9, 0.0)
+    v_inf = tl.where(mask, ((river_inflow + flood_inflow + inflow) * time_step).to(sum_dtype) * 1e-9, 0.0)
+    v_out = tl.where(mask, ((river_outflow + flood_outflow) * time_step).to(sum_dtype) * 1e-9, 0.0)
+    v_ier = tl.where(
+        mask,
+        (
+            total_stage_pre
+            - total_storage_hp
+            + (
+                river_inflow
+                + flood_inflow
+                + runoff
+                + inflow
+                - river_outflow
+                - flood_outflow
+                - (global_bifurcation_outflow if HAS_BIFURCATION else 0.0)
+            )
+            * time_step
+        ).to(sum_dtype)
+        * 1e-9,
+        0.0,
+    )
+    col8 = tl.arange(0, 8)
+    c2d = col8[None, :]
+    mat_a = tl.where(
+        c2d == 0, v_pre[:, None],
+        tl.where(
+            (c2d == 1) | (c2d == 2), v_nxt[:, None],
+            tl.where(
+                c2d == 3, v_inf[:, None],
+                tl.where(
+                    c2d == 4, v_out[:, None],
+                    tl.where(c2d == 5, v_ier[:, None], 0.0),
+                ),
+            ),
+        ),
+    )
+    sums_a = tl.sum(mat_a, axis=0)
+    ptrs_a = tl.where(
+        col8 == 0, total_storage_pre_sum_ptr + current_step,
+        tl.where(
+            col8 == 1, total_storage_next_sum_ptr + current_step,
+            tl.where(
+                col8 == 2, total_storage_new_sum_ptr + current_step,
+                tl.where(
+                    col8 == 3, total_inflow_sum_ptr + current_step,
+                    tl.where(
+                        col8 == 4, total_outflow_sum_ptr + current_step,
+                        total_inflow_error_sum_ptr + current_step,
+                    ),
+                ),
+            ),
+        ),
+    )
+    tl.atomic_add(ptrs_a, sums_a, mask=(col8 < 6) & (sums_a != 0.0), sem="relaxed")
 
     total_storage = hm.to_compute(total_storage_hp, river_outflow)
     stage_total = total_storage if HAS_LEVEE else total_storage_hp
 
     # ---- 2. Flood stage computation ----
     river_height = tl.load(river_height_ptr + offs, mask=mask, other=0.0)
-    catchment_area = tl.load(
-        catchment_area_ptr + offs, mask=mask, other=1.0,
-    )
     river_width = tl.load(river_width_ptr + offs, mask=mask, other=1.0)
     river_length = tl.load(river_length_ptr + offs, mask=mask, other=1.0)
     
     river_max_storage = river_length * river_width * river_height
-    catchment_width = hm.divide(catchment_area, river_length)
-    width_increment = hm.divide(catchment_width, num_flood_levels)
 
     # Determine flood level by scanning the storage table in FP32 with single FP64 tie-breaker.
     is_wet = total_storage > river_max_storage
@@ -408,6 +451,11 @@ def compute_flood_stage_log_kernel(
     else:
         any_work = mask & is_wet
     if num_catchments < 1024 or tl.sum(any_work.to(tl.int32), 0) > 0:
+        catchment_area = tl.load(
+            catchment_area_ptr + offs, mask=any_work, other=1.0,
+        )
+        catchment_width = hm.divide(catchment_area, river_length)
+        width_increment = hm.divide(catchment_width, num_flood_levels)
         level = tl.where(is_wet, 0, -1)
     
         S_accum = river_max_storage
@@ -420,8 +468,8 @@ def compute_flood_stage_log_kernel(
     
         for i in tl.static_range(num_flood_levels):
             H_curr = tl.load(
-                flood_depth_table_ptr + offs * num_flood_levels + i,
-                mask=mask,
+                flood_depth_table_soa_ptr + i * num_catchments + offs,
+                mask=any_work,
                 other=0.0,
             )
             W_curr = river_width + (i + 1) * width_increment
@@ -432,7 +480,7 @@ def compute_flood_stage_log_kernel(
         
             is_above = total_storage > S_curr
             if not HAS_LEVEE and stage_total.dtype != total_storage.dtype:
-                any_tie = any_tie | (mask & (total_storage == S_curr))
+                any_tie = any_tie | (any_work & (total_storage == S_curr))
             level += tl.where(is_above, 1, 0)
             prev_total_storage = tl.where(is_above, S_curr, prev_total_storage)
             prev_flood_depth = tl.where(is_above, H_curr, prev_flood_depth)
@@ -452,8 +500,8 @@ def compute_flood_stage_log_kernel(
                 next_flood_depth = 0.0
                 for i in tl.static_range(num_flood_levels):
                     H_curr = tl.load(
-                        flood_depth_table_ptr + offs * num_flood_levels + i,
-                        mask=mask,
+                        flood_depth_table_soa_ptr + i * num_catchments + offs,
+                        mask=any_work,
                         other=0.0,
                     )
                     W_curr = river_width + (i + 1) * width_increment
@@ -508,6 +556,7 @@ def compute_flood_stage_log_kernel(
             no_flood_cond, 0.0,
             tl.where(level == num_flood_levels, 1.0, flood_fraction_mid)
         )
+        flood_area = flood_fraction * catchment_area
 
     else:
         river_storage_final_hp = total_storage_hp
@@ -515,8 +564,8 @@ def compute_flood_stage_log_kernel(
         river_depth = tl.maximum(hm.divide(hm.divide(river_storage_final, river_length), river_width), 0.0)
         flood_depth = tl.zeros_like(river_width)
         flood_fraction = tl.zeros_like(river_width)
+        flood_area = tl.zeros_like(river_width)
 
-    flood_area    = flood_fraction * catchment_area
     flood_storage_final_hp = tl.maximum(
         total_storage_hp - river_storage_final_hp, 0.0,
     )
@@ -524,18 +573,37 @@ def compute_flood_stage_log_kernel(
         flood_storage_final_hp, river_outflow,
     )
 
-    # log
+    # log (single 2D reduction + parallel warp-lane atomic_add)
     total_storage_stage_new = (
         river_storage_final_hp + flood_storage_final_hp
     )
-    tl.atomic_add(
-        total_storage_stage_sum_ptr + current_step,
-        tl.sum(tl.where(non_levee, total_storage_stage_new, 0.0)) * 1e-9,
+    vb0 = tl.where(non_levee, total_storage_stage_new.to(sum_dtype) * 1e-9, 0.0)
+    vb1 = tl.where(non_levee, river_storage_final.to(sum_dtype) * 1e-9, 0.0)
+    vb2 = tl.where(non_levee, flood_storage_final.to(sum_dtype) * 1e-9, 0.0)
+    vb3 = tl.where(non_levee, flood_area.to(sum_dtype) * 1e-9, 0.0)
+    vb4 = tl.where(non_levee, ((total_storage_stage_new - total_storage_hp) * 1e-9).to(sum_dtype), 0.0)
+    mat_b = tl.where(
+        c2d == 0, vb0[:, None],
+        tl.where(
+            c2d == 1, vb1[:, None],
+            tl.where(
+                c2d == 2, vb2[:, None],
+                tl.where(c2d == 3, vb3[:, None], tl.where(c2d == 4, vb4[:, None], 0.0)),
+            ),
+        ),
     )
-    tl.atomic_add(river_storage_sum_ptr + current_step, tl.sum(tl.where(non_levee, river_storage_final, 0)) * 1e-9)
-    tl.atomic_add(flood_storage_sum_ptr + current_step, tl.sum(tl.where(non_levee, flood_storage_final, 0)) * 1e-9)
-    tl.atomic_add(flood_area_sum_ptr + current_step, tl.sum(tl.where(non_levee, flood_area, 0)) * 1e-9)
-    tl.atomic_add(total_stage_error_sum_ptr + current_step, tl.sum(tl.where(non_levee, (total_storage_stage_new - total_storage_hp) * 1e-9, 0)))
+    sums_b = tl.sum(mat_b, axis=0)
+    ptrs_b = tl.where(
+        col8 == 0, total_storage_stage_sum_ptr + current_step,
+        tl.where(
+            col8 == 1, river_storage_sum_ptr + current_step,
+            tl.where(
+                col8 == 2, flood_storage_sum_ptr + current_step,
+                tl.where(col8 == 3, flood_area_sum_ptr + current_step, total_stage_error_sum_ptr + current_step),
+            ),
+        ),
+    )
+    tl.atomic_add(ptrs_b, sums_b, mask=(col8 < 5) & (sums_b != 0.0), sem="relaxed")
     # Return to zero
     tl.store(outgoing_storage_ptr + offs, 0.0, mask=mask)
 
@@ -577,7 +645,7 @@ def compute_flood_stage_batched_kernel(
     flood_fraction_ptr,          # *f32: Flood fraction (in/out)
     # Reference/lookup table pointers
     river_height_ptr,            # *f32: River height
-    flood_depth_table_ptr,       # *f32: Lookup table - flood depth
+    flood_depth_table_soa_ptr,   # *f32: Level-major lookup table (num_flood_levels, num_catchments)
     catchment_area_ptr,         # *f32: Catchment area
     river_width_ptr,             # *f32: River width
     river_length_ptr,            # *f32: River length
@@ -590,7 +658,7 @@ def compute_flood_stage_batched_kernel(
     batched_runoff: tl.constexpr,
     batched_inflow: tl.constexpr,
     batched_river_height: tl.constexpr,
-    batched_flood_depth_table: tl.constexpr,
+    batched_flood_depth_table_soa: tl.constexpr,
     batched_catchment_area: tl.constexpr,
     batched_river_width: tl.constexpr,
     batched_river_length: tl.constexpr,
@@ -612,8 +680,6 @@ def compute_flood_stage_batched_kernel(
     # ---- Load shared (non-member) parameters once ----
     if not batched_river_height:
         river_height_shared = tl.load(river_height_ptr + offs, mask=mask)
-    if not batched_catchment_area:
-        catchment_area_shared = tl.load(catchment_area_ptr + offs, mask=mask)
     if not batched_river_width:
         river_width_shared = tl.load(river_width_ptr + offs, mask=mask)
     if not batched_river_length:
@@ -623,9 +689,6 @@ def compute_flood_stage_batched_kernel(
     # Pre-compute derived constants that don't change across members
     if not batched_river_height and not batched_river_width and not batched_river_length:
         river_max_storage_shared = river_length_shared * river_width_shared * river_height_shared
-    if not batched_catchment_area and not batched_river_length:
-        catchment_width_shared = hm.divide(catchment_area_shared, river_length_shared)
-        width_increment_shared = hm.divide(catchment_width_shared, num_flood_levels)
 
     # ---- Loop over members ----
     for t in tl.range(ensemble_size):
@@ -679,7 +742,6 @@ def compute_flood_stage_batched_kernel(
         # ---- 2. Flood stage computation ----
         # Use pre-loaded shared values or load per-member batched values
         river_height = tl.load(river_height_ptr + idx, mask=mask) if batched_river_height else river_height_shared
-        catchment_area = tl.load(catchment_area_ptr + idx, mask=mask) if batched_catchment_area else catchment_area_shared
         river_width = tl.load(river_width_ptr + idx, mask=mask) if batched_river_width else river_width_shared
         river_length = tl.load(river_length_ptr + idx, mask=mask) if batched_river_length else river_length_shared
 
@@ -688,11 +750,6 @@ def compute_flood_stage_batched_kernel(
             river_max_storage = river_length * river_width * river_height
         else:
             river_max_storage = river_max_storage_shared
-        if batched_catchment_area or batched_river_length:
-            catchment_width = hm.divide(catchment_area, river_length)
-            width_increment = hm.divide(catchment_width, num_flood_levels)
-        else:
-            width_increment = width_increment_shared
 
         is_wet = total_storage > river_max_storage
         if not HAS_LEVEE and stage_total.dtype != total_storage.dtype:
@@ -701,6 +758,13 @@ def compute_flood_stage_batched_kernel(
         else:
             any_work = mask & is_wet
         if num_catchments < 1024 or tl.sum(any_work.to(tl.int32), 0) > 0:
+            catchment_area = tl.load(
+                catchment_area_ptr + (idx if batched_catchment_area else offs),
+                mask=any_work,
+                other=1.0,
+            )
+            catchment_width = hm.divide(catchment_area, river_length)
+            width_increment = hm.divide(catchment_width, num_flood_levels)
             level = tl.where(is_wet, 0, -1)
 
             S_accum = river_max_storage
@@ -712,14 +776,14 @@ def compute_flood_stage_batched_kernel(
             next_flood_depth = 0.0
 
             # Table offset: when not batched, table_base_offset is 0 and addresses
-            # don't depend on member → Triton compiler can hoist these loads.
-            if batched_flood_depth_table:
+            # don't depend on member -> Triton compiler can hoist these loads.
+            if batched_flood_depth_table_soa:
                 table_base_offset = member_offset * num_flood_levels
             else:
                 table_base_offset = 0
 
             for i in tl.static_range(num_flood_levels):
-                H_curr = tl.load(flood_depth_table_ptr + table_base_offset + offs * num_flood_levels + i, mask=mask)
+                H_curr = tl.load(flood_depth_table_soa_ptr + table_base_offset + i * num_catchments + offs, mask=any_work, other=0.0)
                 W_curr = river_width + (i + 1) * width_increment
                 dS = river_length * 0.5 * (prev_W + W_curr) * (H_curr - prev_H)
                 S_curr = S_accum + dS
@@ -728,7 +792,7 @@ def compute_flood_stage_batched_kernel(
 
                 is_above = total_storage > S_curr
                 if not HAS_LEVEE and stage_total.dtype != total_storage.dtype:
-                    any_tie = any_tie | (mask & (total_storage == S_curr))
+                    any_tie = any_tie | (any_work & (total_storage == S_curr))
                 level += tl.where(is_above, 1, 0)
                 prev_total_storage = tl.where(is_above, S_curr, prev_total_storage)
                 prev_flood_depth = tl.where(is_above, H_curr, prev_flood_depth)
@@ -747,7 +811,7 @@ def compute_flood_stage_batched_kernel(
                     prev_flood_depth = 0.0
                     next_flood_depth = 0.0
                     for i in tl.static_range(num_flood_levels):
-                        H_curr = tl.load(flood_depth_table_ptr + table_base_offset + offs * num_flood_levels + i, mask=mask)
+                        H_curr = tl.load(flood_depth_table_soa_ptr + table_base_offset + i * num_catchments + offs, mask=any_work, other=0.0)
                         W_curr = river_width + (i + 1) * width_increment
                         dS = river_length * 0.5 * (prev_W + W_curr) * (H_curr - prev_H)
                         S_curr = S_accum + dS
@@ -837,7 +901,7 @@ def compute_flood_stage_batched_kernel(
 @triton.jit
 def flood_stage_inline(
     total_storage_hp, river_height, catchment_area, river_width, river_length,
-    table_row_ptr, mask,
+    table_col_ptr, table_stride, mask,
     num_flood_levels: tl.constexpr,
     HAS_LEVEE: tl.constexpr,
 ):
@@ -857,7 +921,7 @@ def flood_stage_inline(
     prev_flood_depth = tl.zeros_like(river_max_storage)
     next_flood_depth = tl.zeros_like(river_max_storage)
     for i in tl.static_range(num_flood_levels):
-        H_curr = tl.load(table_row_ptr + i, mask=mask, other=0.0)
+        H_curr = tl.load(table_col_ptr + i * table_stride, mask=mask, other=0.0)
         W_curr = river_width + (i + 1) * width_increment
         dS = river_length * 0.5 * (prev_W + W_curr) * (H_curr - prev_H)
         S_curr = S_accum + dS
@@ -918,13 +982,13 @@ def initial_flood_stage_cells_inline(
     cell, catchment, mask,
     river_storage_ptr, flood_storage_ptr, protected_storage_ptr,
     river_depth_ptr, flood_depth_ptr, protected_depth_ptr, flood_fraction_ptr,
-    river_height_ptr, flood_depth_table_ptr, catchment_area_ptr,
+    river_height_ptr, flood_depth_table_soa_ptr, catchment_area_ptr,
     river_width_ptr, river_length_ptr,
     num_catchments: tl.constexpr,
     num_flood_levels: tl.constexpr,
     HAS_LEVEE: tl.constexpr,
     batched_river_height: tl.constexpr,
-    batched_flood_depth_table: tl.constexpr,
+    batched_flood_depth_table_soa: tl.constexpr,
     batched_catchment_area: tl.constexpr,
     batched_river_width: tl.constexpr,
     batched_river_length: tl.constexpr,
@@ -948,11 +1012,16 @@ def initial_flood_stage_cells_inline(
     river_length = tl.load(
         river_length_ptr + (cell if batched_river_length else catchment), mask=mask, other=1.0
     )
-    table_row = (cell if batched_flood_depth_table else catchment) * num_flood_levels
+    table_member_offset = (
+        (cell // num_catchments) * (num_flood_levels * num_catchments)
+        if batched_flood_depth_table_soa
+        else 0
+    )
     river_storage_hp, flood_storage_hp, river_depth, flood_depth, flood_fraction = (
         flood_stage_inline(
             total_storage_hp, river_height, catchment_area, river_width, river_length,
-            flood_depth_table_ptr + table_row, mask, num_flood_levels, HAS_LEVEE,
+            flood_depth_table_soa_ptr + table_member_offset + catchment,
+            num_catchments, mask, num_flood_levels, HAS_LEVEE,
         )
     )
     tl.store(river_storage_ptr + cell, river_storage_hp, mask=mask)
@@ -969,7 +1038,7 @@ def initial_flood_stage_cells_inline(
 def compute_initial_flood_stage_kernel(
     river_storage_ptr, flood_storage_ptr, protected_storage_ptr,
     river_depth_ptr, flood_depth_ptr, protected_depth_ptr, flood_fraction_ptr,
-    river_height_ptr, flood_depth_table_ptr, catchment_area_ptr,
+    river_height_ptr, flood_depth_table_soa_ptr, catchment_area_ptr,
     river_width_ptr, river_length_ptr,
     num_catchments: tl.constexpr,
     num_flood_levels: tl.constexpr,
@@ -981,7 +1050,7 @@ def compute_initial_flood_stage_kernel(
         offs, offs, offs < num_catchments,
         river_storage_ptr, flood_storage_ptr, protected_storage_ptr,
         river_depth_ptr, flood_depth_ptr, protected_depth_ptr, flood_fraction_ptr,
-        river_height_ptr, flood_depth_table_ptr, catchment_area_ptr,
+        river_height_ptr, flood_depth_table_soa_ptr, catchment_area_ptr,
         river_width_ptr, river_length_ptr,
         num_catchments, num_flood_levels, HAS_LEVEE,
         False, False, False, False, False,
@@ -992,14 +1061,14 @@ def compute_initial_flood_stage_kernel(
 def compute_initial_flood_stage_batched_kernel(
     river_storage_ptr, flood_storage_ptr, protected_storage_ptr,
     river_depth_ptr, flood_depth_ptr, protected_depth_ptr, flood_fraction_ptr,
-    river_height_ptr, flood_depth_table_ptr, catchment_area_ptr,
+    river_height_ptr, flood_depth_table_soa_ptr, catchment_area_ptr,
     river_width_ptr, river_length_ptr,
     num_catchments: tl.constexpr,
     num_flood_levels: tl.constexpr,
     ensemble_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     batched_river_height: tl.constexpr,
-    batched_flood_depth_table: tl.constexpr,
+    batched_flood_depth_table_soa: tl.constexpr,
     batched_catchment_area: tl.constexpr,
     batched_river_width: tl.constexpr,
     batched_river_length: tl.constexpr,
@@ -1012,9 +1081,9 @@ def compute_initial_flood_stage_batched_kernel(
         cell < num_catchments * ensemble_size,
         river_storage_ptr, flood_storage_ptr, protected_storage_ptr,
         river_depth_ptr, flood_depth_ptr, protected_depth_ptr, flood_fraction_ptr,
-        river_height_ptr, flood_depth_table_ptr, catchment_area_ptr,
+        river_height_ptr, flood_depth_table_soa_ptr, catchment_area_ptr,
         river_width_ptr, river_length_ptr,
         num_catchments, num_flood_levels, HAS_LEVEE,
-        batched_river_height, batched_flood_depth_table, batched_catchment_area,
+        batched_river_height, batched_flood_depth_table_soa, batched_catchment_area,
         batched_river_width, batched_river_length,
     )

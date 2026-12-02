@@ -90,7 +90,7 @@ __device__ __forceinline__ void k_outflow_cell(
     STO* __restrict__ river_inflow, REAL* __restrict__ river_outflow,
     const REAL* __restrict__ river_manning, const REAL* __restrict__ river_depth,
     const REAL* __restrict__ river_width, const REAL* __restrict__ river_length,
-    const REAL* __restrict__ river_height, const STO* __restrict__ river_storage,
+    const REAL* __restrict__ river_bed_elevation, const STO* __restrict__ river_storage,
     STO* __restrict__ flood_inflow, REAL* __restrict__ flood_outflow,
     const REAL* __restrict__ flood_manning, const REAL* __restrict__ flood_depth,
     const REAL* __restrict__ catchment_elevation,
@@ -108,7 +108,7 @@ __device__ __forceinline__ void k_outflow_cell(
 {
     REAL time_step = __ldg(time_step_ptr);
 
-    int dn = downstream_idx[t];
+    int dn = __ldg(downstream_idx + t);
     bool is_river_mouth = (dn == (int)t);
 
     REAL r_out = river_outflow[t];
@@ -116,17 +116,11 @@ __device__ __forceinline__ void k_outflow_cell(
     REAL r_dep = __ldg(river_depth + t);
     REAL r_wid = __ldg(river_width + t);
     REAL r_len = __ldg(river_length + t);
-    REAL r_hgt = __ldg(river_height + t);
+    REAL river_elevation = __ldg(river_bed_elevation + t);
 
-    REAL f_out = flood_outflow[t];
-    REAL f_man = __ldg(flood_manning + t);
-    REAL f_dep = __ldg(flood_depth + t);
     REAL c_elv = __ldg(catchment_elevation + t);
     REAL dn_dist = __ldg(downstream_distance + t);
-
     REAL r_cs_dep = __ldg(river_cross_section_depth + t);
-    REAL f_cs_dep = __ldg(flood_cross_section_depth + t);
-    REAL f_cs_area = __ldg(flood_cross_section_area + t);
 
     STO r_sto_hp = river_storage[t];
     STO f_sto_hp = flood_storage[t];
@@ -139,13 +133,10 @@ __device__ __forceinline__ void k_outflow_cell(
     }
     REAL total_storage = (REAL)storage_sum;
 
-    REAL river_elevation = c_elv - r_hgt;
     REAL wse = r_dep + river_elevation;
 
     REAL r_dep_dn = __ldg(river_depth + dn);
-    REAL r_hgt_dn = __ldg(river_height + dn);
-    REAL c_elv_dn = __ldg(catchment_elevation + dn);
-    REAL river_elevation_dn = c_elv_dn - r_hgt_dn;
+    REAL river_elevation_dn = __ldg(river_bed_elevation + dn);
     REAL wse_dn = r_dep_dn + river_elevation_dn;
 
     if (is_river_mouth) wse_dn = c_elv;
@@ -165,30 +156,34 @@ __device__ __forceinline__ void k_outflow_cell(
     REAL r_sifd = fmax(sqrt(upd_r_cs_dep * r_cs_dep), (REAL)1e-6);
     REAL flood_surface = is_river_mouth ? wse : max_wse;
     REAL upd_f_cs_dep = fmax(flood_surface - c_elv, (REAL)0.0);
-    REAL f_sifd = fmax(sqrt(upd_f_cs_dep * f_cs_dep), (REAL)1e-6);
+    REAL f_sifd = (upd_f_cs_dep > (REAL)0.0)
+        ? fmax(sqrt(upd_f_cs_dep * __ldg(flood_cross_section_depth + t)), (REAL)1e-6)
+        : (REAL)1e-6;
 
     // HF-UPSTREAM-FIX[CMF-01]: Do not double-subtract above-channel area from floodplain cross-section
     //   upstream: CaMa-Flood v4.31 cmf_calc_outflw_mod.F90:95,152 (and damout:488) subtracts D2FLDDPH*D2RIVWTH from P2FLDSTO/L even though P2FLDSTO already excludes above-channel storage.
     //   fix: Use max(flood_storage / river_length, 0) directly as floodplain cross-sectional area.
-    REAL upd_f_cs_area = fmax(fs / r_len, (REAL)0.0);
+    REAL upd_f_cs_area = (fs > (REAL)0.0) ? fmax(fs / r_len, (REAL)0.0) : (REAL)0.0;
 
     REAL r_cs_area = upd_r_cs_dep * r_wid;
     bool river_condition = (r_sifd > (REAL)1e-5) && (r_cs_area > (REAL)1e-5);
     REAL upd_r_out = (REAL)0.0;
-    if (river_condition || sizeof(REAL) == sizeof(float)) {
+    if (river_condition) {
         REAL unit_r_out = r_out / r_wid;
         REAL num_r = r_wid * (unit_r_out + gravity * time_step * r_sifd * river_slope);
         REAL den_r = (REAL)1.0 + gravity * time_step * (r_man * r_man) * fabs(unit_r_out)
                       * cmf_inv_d73(r_sifd);
         upd_r_out = num_r / den_r;
     }
-    upd_r_out = river_condition ? upd_r_out : (REAL)0.0;
 
-    // Flood momentum is lane-local: dry lanes keep 0 and wet lanes pay the
-    // expensive sqrt(f_imp_area) + cbrt momentum path.
+    // Flood momentum is lane-local: dry lanes skip flood_outflow / flood_manning /
+    // flood_cross_section_area global loads entirely.
     bool flood_condition = (f_sifd > (REAL)1e-5) && (upd_f_cs_area > (REAL)1e-5);
     REAL upd_f_out = (REAL)0.0;
     if (flood_condition) {
+        REAL f_out = flood_outflow[t];
+        REAL f_man = __ldg(flood_manning + t);
+        REAL f_cs_area = __ldg(flood_cross_section_area + t);
         REAL f_imp_area = fmax(sqrt(upd_f_cs_area * fmax(f_cs_area, (REAL)1e-6)), (REAL)1e-6);
         REAL num_f = f_out + gravity * time_step * f_imp_area * flood_slope;
         REAL den_f = (REAL)1.0 + gravity * time_step * (f_man * f_man) * fabs(f_out)
@@ -211,6 +206,9 @@ __device__ __forceinline__ void k_outflow_cell(
 
     if constexpr (!BASE_ONLY) {
         if (has_reservoir && is_dam_upstream && is_dam_upstream[t]) {
+            REAL c_elv_dn = __ldg(catchment_elevation + dn);
+            REAL f_man = __ldg(flood_manning + t);
+            REAL f_dep = __ldg(flood_depth + t);
             REAL bed_slope = (c_elv - c_elv_dn) / dn_dist;
             bed_slope = fmax(bed_slope, min_kinematic_slope);
             REAL kin_riv_vel = ((REAL)1.0 / r_man) * sqrt(bed_slope) * cmf_pow23(r_dep);
@@ -219,7 +217,7 @@ __device__ __forceinline__ void k_outflow_cell(
             REAL kin_riv = fmin(r_wid * r_dep * kin_riv_vel, rs / time_step);
             REAL bed_slope_f = fmin(bed_slope, (REAL)CMF_ROUTING_SLOPE_LIMIT);
             REAL kin_fld_vel = ((REAL)1.0 / f_man) * sqrt(bed_slope_f) * cmf_pow23(f_dep);
-            REAL kin_fld_area = upd_f_cs_area;
+            REAL kin_fld_area = fmax(fs / r_len, (REAL)0.0);
             REAL kin_fld = fmin(kin_fld_area * kin_fld_vel, fs / time_step);
             upd_r_out = kin_riv;
             upd_f_out = kin_fld;
@@ -256,7 +254,7 @@ __device__ __forceinline__ void outflow(const A& a, long t)
     constexpr bool BASE_ONLY = !HAS_RESERVOIR && !HAS_SEA_LEVEL;
     k_outflow_cell<BASE_ONLY, REAL, STO>(
         a.downstream_idx_ptr, a.river_inflow_ptr, a.river_outflow_ptr, a.river_manning_ptr,
-        a.river_depth_ptr, a.river_width_ptr, a.river_length_ptr, a.river_height_ptr,
+        a.river_depth_ptr, a.river_width_ptr, a.river_length_ptr, a.river_bed_elevation_ptr,
         a.river_storage_ptr, a.flood_inflow_ptr, a.flood_outflow_ptr, a.flood_manning_ptr,
         a.flood_depth_ptr, a.catchment_elevation_ptr, a.downstream_distance_ptr,
         a.flood_storage_ptr, cmf_optional<HAS_LEVEE>(a.protected_storage_ptr),
@@ -313,7 +311,7 @@ __device__ __forceinline__ void outflow_members(A a, long t, long member)
     if (a.batched_river_manning) a.river_manning_ptr += member_offset;
     if (a.batched_river_width) a.river_width_ptr += member_offset;
     if (a.batched_river_length) a.river_length_ptr += member_offset;
-    if (a.batched_river_height) a.river_height_ptr += member_offset;
+    if (a.batched_river_bed_elevation) a.river_bed_elevation_ptr += member_offset;
     if (a.batched_flood_manning) a.flood_manning_ptr += member_offset;
     if (a.batched_catchment_elevation) a.catchment_elevation_ptr += member_offset;
     if (a.batched_downstream_distance) a.downstream_distance_ptr += member_offset;

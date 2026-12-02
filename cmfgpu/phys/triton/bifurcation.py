@@ -29,8 +29,7 @@ def compute_bifurcation_outflow_kernel(
     bifurcation_elevation_ptr,                  # *f32: Bifurcation elevation
     bifurcation_cross_section_depth_ptr,   # *f32: Bifurcation cross-section depth
     river_depth_ptr,                            # *f32: River depth
-    river_height_ptr,                           # *f32: River bank height
-    catchment_elevation_ptr,                    # *f32: Catchment elevation
+    river_bed_elevation_ptr,                    # *f32: River bed elevation
     river_storage_ptr,                          # *f64: River storage
     flood_storage_ptr,                          # *f64: Flood storage
     outgoing_storage_ptr,                       # *f64: Outgoing storage (in/out)
@@ -50,6 +49,7 @@ def compute_bifurcation_outflow_kernel(
     time_step = tl.load(time_step_ptr)
     
     # Load indices
+    # Topology is never batched
     bifurcation_catchment_idx = tl.load(bifurcation_catchment_idx_ptr + offs, mask=mask, other=0)
     bifurcation_downstream_idx = tl.load(bifurcation_downstream_idx_ptr + offs, mask=mask, other=0)
 
@@ -60,19 +60,18 @@ def compute_bifurcation_outflow_kernel(
         ) | (tl.load(is_dam_related_ptr + bifurcation_downstream_idx, mask=mask, other=0) != 0)
     
     # Load bifurcation properties
-    
     bifurcation_length = tl.load(bifurcation_length_ptr + offs, mask=mask, other=0.0)
     
     # Derive diagnostics from persistent state without workspace tensors.
+    # D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT
+    # precomputed as river_bed_elevation.
     bifurcation_water_surface_elevation = (
         tl.load(river_depth_ptr + bifurcation_catchment_idx, mask=mask, other=0.0)
-        + (tl.load(catchment_elevation_ptr + bifurcation_catchment_idx, mask=mask, other=0.0)
-           - tl.load(river_height_ptr + bifurcation_catchment_idx, mask=mask, other=0.0))
+        + tl.load(river_bed_elevation_ptr + bifurcation_catchment_idx, mask=mask, other=0.0)
     )
     bifurcation_water_surface_elevation_downstream = (
         tl.load(river_depth_ptr + bifurcation_downstream_idx, mask=mask, other=0.0)
-        + (tl.load(catchment_elevation_ptr + bifurcation_downstream_idx, mask=mask, other=0.0)
-           - tl.load(river_height_ptr + bifurcation_downstream_idx, mask=mask, other=0.0))
+        + tl.load(river_bed_elevation_ptr + bifurcation_downstream_idx, mask=mask, other=0.0)
     )
     max_bifurcation_water_surface_elevation = tl.maximum(bifurcation_water_surface_elevation, bifurcation_water_surface_elevation_downstream)
 
@@ -83,10 +82,7 @@ def compute_bifurcation_outflow_kernel(
     sum_bifurcation_outflow = tl.zeros_like(bifurcation_length)
 
     for level in tl.static_range(num_bifurcation_levels):
-        
         level_idx = offs * num_bifurcation_levels + level
-        bifurcation_manning = tl.load(bifurcation_manning_ptr + level_idx, mask=mask, other=0.0)
-        bifurcation_cross_section_depth = tl.load(bifurcation_cross_section_depth_ptr + level_idx, mask=mask, other=0.0)
         bifurcation_elevation = tl.load(bifurcation_elevation_ptr + level_idx, mask=mask, other=0.0)
         if HAS_RESERVOIR:
             bifurcation_elevation = tl.where(
@@ -94,29 +90,34 @@ def compute_bifurcation_outflow_kernel(
             )
         # Calculate bifurcation cross-section depth
         updated_bifurcation_cross_section_depth = tl.maximum(max_bifurcation_water_surface_elevation - bifurcation_elevation, 0.0)
-        # Calculate semi-implicit flow depth for bifurcation
-        bifurcation_semi_implicit_flow_depth = hm.sqrt(
-            updated_bifurcation_cross_section_depth
-            * hm.at_least(bifurcation_cross_section_depth, 0.01)
-        )
-        bifurcation_condition = bifurcation_semi_implicit_flow_depth > hm.constant(1e-5, bifurcation_semi_implicit_flow_depth)
+        csd_active = mask & (updated_bifurcation_cross_section_depth > 0.0)
         updated_bifurcation_outflow = tl.zeros_like(bifurcation_length)
-        if tl.sum((mask & bifurcation_condition).to(tl.int32), 0) > 0:
-            bifurcation_width = tl.load(bifurcation_width_ptr + level_idx, mask=mask, other=1.0)
-            bifurcation_outflow = tl.load(bifurcation_outflow_ptr + level_idx, mask=mask, other=0.0)
-
-            unit_bifurcation_outflow = hm.divide(bifurcation_outflow, bifurcation_width)
-
-            numerator = bifurcation_width * (
-                unit_bifurcation_outflow + gravity * time_step 
-                * bifurcation_semi_implicit_flow_depth * bifurcation_slope
+        if tl.sum(csd_active.to(tl.int32), 0) > 0:
+            bifurcation_cross_section_depth = tl.load(
+                bifurcation_cross_section_depth_ptr + level_idx, mask=csd_active, other=0.0
             )
-            denominator = 1.0 + gravity * time_step * (bifurcation_manning * bifurcation_manning) * tl.abs(unit_bifurcation_outflow) \
-                        * hm.divide(1.0, bifurcation_semi_implicit_flow_depth * bifurcation_semi_implicit_flow_depth * hm.cbrt(bifurcation_semi_implicit_flow_depth))
-            
-            updated_bifurcation_outflow = tl.where(
-                bifurcation_condition, hm.divide(numerator, denominator), 0.0
+            # Calculate semi-implicit flow depth for bifurcation
+            bifurcation_semi_implicit_flow_depth = hm.sqrt(
+                updated_bifurcation_cross_section_depth
+                * hm.at_least(bifurcation_cross_section_depth, 0.01)
             )
+            bifurcation_condition = bifurcation_semi_implicit_flow_depth > hm.constant(1e-5, bifurcation_semi_implicit_flow_depth)
+            active_flow = mask & bifurcation_condition
+            if tl.sum(active_flow.to(tl.int32), 0) > 0:
+                bifurcation_manning = tl.load(bifurcation_manning_ptr + level_idx, mask=active_flow, other=0.0)
+                bifurcation_width = tl.load(bifurcation_width_ptr + level_idx, mask=active_flow, other=1.0)
+                bifurcation_outflow = tl.load(bifurcation_outflow_ptr + level_idx, mask=active_flow, other=0.0)
+
+                unit_bifurcation_outflow = hm.divide(bifurcation_outflow, bifurcation_width)
+                numerator = bifurcation_width * (
+                    unit_bifurcation_outflow + gravity * time_step 
+                    * bifurcation_semi_implicit_flow_depth * bifurcation_slope
+                )
+                denominator = 1.0 + gravity * time_step * (bifurcation_manning * bifurcation_manning) * tl.abs(unit_bifurcation_outflow) \
+                            * hm.divide(1.0, bifurcation_semi_implicit_flow_depth * bifurcation_semi_implicit_flow_depth * hm.cbrt(bifurcation_semi_implicit_flow_depth))
+                updated_bifurcation_outflow = tl.where(
+                    bifurcation_condition, hm.divide(numerator, denominator), 0.0
+                )
         sum_bifurcation_outflow += updated_bifurcation_outflow
         tl.store(bifurcation_cross_section_depth_ptr + level_idx, updated_bifurcation_cross_section_depth, mask=mask)
         tl.store(bifurcation_outflow_ptr + level_idx, updated_bifurcation_outflow, mask=mask)
@@ -171,6 +172,7 @@ def compute_bifurcation_inflow_kernel(
     mask = offs < num_bifurcation_paths
     
     # Load indices
+    # Topology is never batched
     bifurcation_catchment_idx = tl.load(bifurcation_catchment_idx_ptr + offs, mask=mask, other=0)
     bifurcation_downstream_idx = tl.load(bifurcation_downstream_idx_ptr + offs, mask=mask, other=0)
     # Load limit rate
@@ -216,8 +218,7 @@ def compute_bifurcation_outflow_batched_kernel(
     bifurcation_elevation_ptr,                  # *f32: Bifurcation elevation
     bifurcation_cross_section_depth_ptr,   # *f32: Bifurcation cross-section depth
     river_depth_ptr,                            # *f32: River depth
-    river_height_ptr,                           # *f32: River bank height
-    catchment_elevation_ptr,                    # *f32: Catchment elevation
+    river_bed_elevation_ptr,                    # *f32: River bed elevation
     river_storage_ptr,                          # *f64: River storage
     flood_storage_ptr,                          # *f64: Flood storage
     outgoing_storage_ptr,                       # *f64: Outgoing storage (in/out)
@@ -234,8 +235,7 @@ def compute_bifurcation_outflow_batched_kernel(
     batched_bifurcation_width: tl.constexpr,
     batched_bifurcation_length: tl.constexpr,
     batched_bifurcation_elevation: tl.constexpr,
-    batched_river_height: tl.constexpr,
-    batched_catchment_elevation: tl.constexpr,
+    batched_river_bed_elevation: tl.constexpr,
     is_dam_related_ptr=None,                    # *bool: dam-related catchment mask
     HAS_RESERVOIR: tl.constexpr = False,        # whether the reservoir module is active
 ):
@@ -270,29 +270,21 @@ def compute_bifurcation_outflow_batched_kernel(
     # Derive diagnostics from this member's source fields.
     catchment_cell = member_offset_catchments + bifurcation_catchment_idx
     downstream_cell = member_offset_catchments + bifurcation_downstream_idx
-    catchment_height_idx = (
-        catchment_cell if batched_river_height else bifurcation_catchment_idx
+    catchment_bed_idx = (
+        catchment_cell if batched_river_bed_elevation else bifurcation_catchment_idx
     )
-    downstream_height_idx = (
-        downstream_cell if batched_river_height else bifurcation_downstream_idx
+    downstream_bed_idx = (
+        downstream_cell if batched_river_bed_elevation else bifurcation_downstream_idx
     )
-    catchment_elevation_idx = (
-        catchment_cell
-        if batched_catchment_elevation else bifurcation_catchment_idx
-    )
-    downstream_elevation_idx = (
-        downstream_cell
-        if batched_catchment_elevation else bifurcation_downstream_idx
-    )
+    # D2SFCELV = D2RIVDPH + D2RIVELV, with D2RIVELV = D2ELEVTN - D2RIVHGT
+    # precomputed as river_bed_elevation.
     bifurcation_water_surface_elevation = (
         tl.load(river_depth_ptr + catchment_cell, mask=mask, other=0.0)
-        + (tl.load(catchment_elevation_ptr + catchment_elevation_idx, mask=mask, other=0.0)
-           - tl.load(river_height_ptr + catchment_height_idx, mask=mask, other=0.0))
+        + tl.load(river_bed_elevation_ptr + catchment_bed_idx, mask=mask, other=0.0)
     )
     bifurcation_water_surface_elevation_downstream = (
         tl.load(river_depth_ptr + downstream_cell, mask=mask, other=0.0)
-        + (tl.load(catchment_elevation_ptr + downstream_elevation_idx, mask=mask, other=0.0)
-           - tl.load(river_height_ptr + downstream_height_idx, mask=mask, other=0.0))
+        + tl.load(river_bed_elevation_ptr + downstream_bed_idx, mask=mask, other=0.0)
     )
     max_bifurcation_water_surface_elevation = tl.maximum(bifurcation_water_surface_elevation, bifurcation_water_surface_elevation_downstream)
 
@@ -308,11 +300,7 @@ def compute_bifurcation_outflow_batched_kernel(
     elevation_base = (member_offset_levels if batched_bifurcation_elevation else 0)
     
     for level in tl.static_range(num_bifurcation_levels):
-        
         level_idx = offs * num_bifurcation_levels + level
-        
-        bifurcation_manning = tl.load(bifurcation_manning_ptr + manning_base + level_idx, mask=mask, other=0.0)
-        bifurcation_cross_section_depth = tl.load(bifurcation_cross_section_depth_ptr + member_offset_levels + level_idx, mask=mask, other=0.0)
         bifurcation_elevation = tl.load(bifurcation_elevation_ptr + elevation_base + level_idx, mask=mask, other=0.0)
         if HAS_RESERVOIR:
             bifurcation_elevation = tl.where(
@@ -320,29 +308,36 @@ def compute_bifurcation_outflow_batched_kernel(
             )
         # Calculate bifurcation cross-section depth
         updated_bifurcation_cross_section_depth = tl.maximum(max_bifurcation_water_surface_elevation - bifurcation_elevation, 0.0)
-        # Calculate semi-implicit flow depth for bifurcation
-        bifurcation_semi_implicit_flow_depth = hm.sqrt(
-            updated_bifurcation_cross_section_depth
-            * hm.at_least(bifurcation_cross_section_depth, 0.01)
-        )
-        bifurcation_condition = bifurcation_semi_implicit_flow_depth > hm.constant(1e-5, bifurcation_semi_implicit_flow_depth)
+        csd_active = mask & (updated_bifurcation_cross_section_depth > 0.0)
         updated_bifurcation_outflow = tl.zeros_like(bifurcation_length)
-        if tl.sum((mask & bifurcation_condition).to(tl.int32), 0) > 0:
-            bifurcation_width = tl.load(bifurcation_width_ptr + width_base + level_idx, mask=mask, other=1.0)
-            bifurcation_outflow = tl.load(bifurcation_outflow_ptr + member_offset_levels + level_idx, mask=mask, other=0.0)
-
-            unit_bifurcation_outflow = hm.divide(bifurcation_outflow, bifurcation_width)
-
-            numerator = bifurcation_width * (
-                unit_bifurcation_outflow + gravity * time_step 
-                * bifurcation_semi_implicit_flow_depth * bifurcation_slope
+        if tl.sum(csd_active.to(tl.int32), 0) > 0:
+            bifurcation_cross_section_depth = tl.load(
+                bifurcation_cross_section_depth_ptr + member_offset_levels + level_idx,
+                mask=csd_active,
+                other=0.0,
             )
-            denominator = 1.0 + gravity * time_step * (bifurcation_manning * bifurcation_manning) * tl.abs(unit_bifurcation_outflow) \
-                        * hm.divide(1.0, bifurcation_semi_implicit_flow_depth * bifurcation_semi_implicit_flow_depth * hm.cbrt(bifurcation_semi_implicit_flow_depth))
-            
-            updated_bifurcation_outflow = tl.where(
-                bifurcation_condition, hm.divide(numerator, denominator), 0.0
+            # Calculate semi-implicit flow depth for bifurcation
+            bifurcation_semi_implicit_flow_depth = hm.sqrt(
+                updated_bifurcation_cross_section_depth
+                * hm.at_least(bifurcation_cross_section_depth, 0.01)
             )
+            bifurcation_condition = bifurcation_semi_implicit_flow_depth > hm.constant(1e-5, bifurcation_semi_implicit_flow_depth)
+            active_flow = mask & bifurcation_condition
+            if tl.sum(active_flow.to(tl.int32), 0) > 0:
+                bifurcation_manning = tl.load(bifurcation_manning_ptr + manning_base + level_idx, mask=active_flow, other=0.0)
+                bifurcation_width = tl.load(bifurcation_width_ptr + width_base + level_idx, mask=active_flow, other=1.0)
+                bifurcation_outflow = tl.load(bifurcation_outflow_ptr + member_offset_levels + level_idx, mask=active_flow, other=0.0)
+
+                unit_bifurcation_outflow = hm.divide(bifurcation_outflow, bifurcation_width)
+                numerator = bifurcation_width * (
+                    unit_bifurcation_outflow + gravity * time_step 
+                    * bifurcation_semi_implicit_flow_depth * bifurcation_slope
+                )
+                denominator = 1.0 + gravity * time_step * (bifurcation_manning * bifurcation_manning) * tl.abs(unit_bifurcation_outflow) \
+                            * hm.divide(1.0, bifurcation_semi_implicit_flow_depth * bifurcation_semi_implicit_flow_depth * hm.cbrt(bifurcation_semi_implicit_flow_depth))
+                updated_bifurcation_outflow = tl.where(
+                    bifurcation_condition, hm.divide(numerator, denominator), 0.0
+                )
         sum_bifurcation_outflow += updated_bifurcation_outflow
         tl.store(bifurcation_cross_section_depth_ptr + member_offset_levels + level_idx, updated_bifurcation_cross_section_depth, mask=mask)
         tl.store(bifurcation_outflow_ptr + member_offset_levels + level_idx, updated_bifurcation_outflow, mask=mask)

@@ -390,18 +390,22 @@ def compute_downscale_permanent_water_kernel(
     num_pixels: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
+    if permanent_water_depth <= 0.0:
+        return
     pid = tl.program_id(0)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < num_pixels
 
     is_perm = tl.load(pixel_is_permanent_water_ptr + offs, mask=mask, other=False)
-    active = mask & is_perm & (permanent_water_depth > 0.0)
-    cur = tl.load(pixel_flood_depth_ptr + offs, mask=active, other=0.0)
-    tl.store(
-        pixel_flood_depth_ptr + offs,
-        tl.maximum(hm.constant(permanent_water_depth, cur), cur),
-        mask=active,
-    )
+    active = mask & is_perm
+    if tl.sum(active.to(tl.int32), 0) > 0:
+        cur = tl.load(pixel_flood_depth_ptr + offs, mask=active, other=0.0)
+        p_depth = hm.constant(permanent_water_depth, cur)
+        tl.store(
+            pixel_flood_depth_ptr + offs,
+            p_depth,
+            mask=active & (cur < p_depth),
+        )
 
 
 @triton.jit
@@ -414,6 +418,8 @@ def compute_downscale_permanent_water_batched_kernel(
     BLOCK_SIZE: tl.constexpr,
     batched_pixel_is_permanent_water: tl.constexpr,
 ):
+    if permanent_water_depth <= 0.0:
+        return
     pid = tl.program_id(0)
     idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = idx < (num_pixels * ensemble_size)
@@ -423,13 +429,15 @@ def compute_downscale_permanent_water_batched_kernel(
     is_perm = tl.load(
         pixel_is_permanent_water_ptr + perm_idx, mask=mask, other=False
     )
-    active = mask & is_perm & (permanent_water_depth > 0.0)
-    cur = tl.load(pixel_flood_depth_ptr + idx, mask=active, other=0.0)
-    tl.store(
-        pixel_flood_depth_ptr + idx,
-        tl.maximum(hm.constant(permanent_water_depth, cur), cur),
-        mask=active,
-    )
+    active = mask & is_perm
+    if tl.sum(active.to(tl.int32), 0) > 0:
+        cur = tl.load(pixel_flood_depth_ptr + idx, mask=active, other=0.0)
+        p_depth = hm.constant(permanent_water_depth, cur)
+        tl.store(
+            pixel_flood_depth_ptr + idx,
+            p_depth,
+            mask=active & (cur < p_depth),
+        )
 
 
 @triton.jit

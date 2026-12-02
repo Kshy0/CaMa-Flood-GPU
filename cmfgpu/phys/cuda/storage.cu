@@ -186,7 +186,7 @@ __device__ __forceinline__ void k_flood_stage_cell(
         REAL next_flood_depth = (REAL)0;
 
         for (int i = 0; i < num_flood_levels; ++i) {
-            REAL H_curr = __ldg(flood_depth_table + t * num_flood_levels + i);
+            REAL H_curr = __ldg(flood_depth_table + (long)i * num_catchments + t);
             REAL W_curr = rw + (i + 1) * width_increment;
             REAL dS = rl * (REAL)0.5 * (prev_W + W_curr) * (H_curr - prev_H);
             REAL S_curr = S_accum + dS;
@@ -279,7 +279,7 @@ __device__ __forceinline__ void flood_stage(const A& a, long t)
         cmf_optional<HAS_LEVEE>(a.protected_storage_ptr),
         cmf_optional<HAS_TOTAL_STORAGE_OUTPUT>(a.total_storage_ptr), a.river_depth_ptr,
         a.flood_depth_ptr, cmf_optional<HAS_LEVEE>(a.protected_depth_ptr),
-        a.flood_fraction_ptr, a.river_height_ptr, a.flood_depth_table_ptr,
+        a.flood_fraction_ptr, a.river_height_ptr, a.flood_depth_table_soa_ptr,
         a.catchment_area_ptr, a.river_width_ptr, a.river_length_ptr,
         cmf_optional<HAS_LEVEE>(balance.is_levee_ptr),
         balance.total_storage_pre_sum_ptr, balance.total_storage_next_sum_ptr,
@@ -318,8 +318,8 @@ __device__ __forceinline__ void flood_stage_members(A a, long t, long member)
         if (a.batched_inflow) a.inflow_ptr += member * a.num_inflow_gauges;
     }
     if (a.batched_river_height) a.river_height_ptr += member_offset;
-    if (a.batched_flood_depth_table)
-        a.flood_depth_table_ptr += member_offset * a.num_flood_levels;
+    if (a.batched_flood_depth_table_soa)
+        a.flood_depth_table_soa_ptr += member_offset * a.num_flood_levels;
     if (a.batched_catchment_area) a.catchment_area_ptr += member_offset;
     if (a.batched_river_width) a.river_width_ptr += member_offset;
     if (a.batched_river_length) a.river_length_ptr += member_offset;
@@ -337,7 +337,7 @@ __device__ __forceinline__ void initial_flood_stage(const A& a, long t)
         nullptr, a.river_storage_ptr, a.flood_storage_ptr,
         cmf_optional<HAS_LEVEE>(a.protected_storage_ptr), nullptr, a.river_depth_ptr,
         a.flood_depth_ptr, cmf_optional<HAS_LEVEE>(a.protected_depth_ptr),
-        a.flood_fraction_ptr, a.river_height_ptr, a.flood_depth_table_ptr,
+        a.flood_fraction_ptr, a.river_height_ptr, a.flood_depth_table_soa_ptr,
         a.catchment_area_ptr, a.river_width_ptr, a.river_length_ptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, a.num_catchments, a.num_flood_levels, t);
@@ -357,8 +357,8 @@ __device__ __forceinline__ void initial_flood_stage_members(A a, long t, long me
         a.protected_depth_ptr += member_offset;
     }
     if (a.batched_river_height) a.river_height_ptr += member_offset;
-    if (a.batched_flood_depth_table)
-        a.flood_depth_table_ptr += member_offset * a.num_flood_levels;
+    if (a.batched_flood_depth_table_soa)
+        a.flood_depth_table_soa_ptr += member_offset * a.num_flood_levels;
     if (a.batched_catchment_area) a.catchment_area_ptr += member_offset;
     if (a.batched_river_width) a.river_width_ptr += member_offset;
     if (a.batched_river_length) a.river_length_ptr += member_offset;
