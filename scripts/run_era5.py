@@ -17,6 +17,7 @@ from hydroforge.contracts import (
     CalendarWindow,
     StatisticsPlan,
 )
+from hydroforge.io.files import output_staging_dir
 from hydroforge.model import OutputConfig
 
 from cmfgpu.models import CaMaFlood
@@ -102,6 +103,7 @@ def main() -> None:
             statistics_plan=statistics_plan,
             workers=output_workers,
             split_by_year=output_split_by_year,
+            staging_dir=output_staging_dir(output_dir),
         ),
         block_size=BLOCK_SIZE,
         input_proxy=input_proxy,

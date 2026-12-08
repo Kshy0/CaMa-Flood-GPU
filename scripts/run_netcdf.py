@@ -12,6 +12,7 @@ import torch.distributed as dist
 from hydroforge.data import InputProxy
 from hydroforge.parallel import setup_distributed
 from hydroforge.data.datasets import NetCDFDataset
+from hydroforge.io.files import output_staging_dir
 from hydroforge.model import OutputConfig
 from torch.utils.data import DataLoader
 
@@ -51,6 +52,10 @@ def main() -> None:
     prefix = "e2o_ecmwf_wrr2_glob15_day_Runoff_"
     suffix = ".nc"
     var_name = "Runoff"
+    # Under a network filesystem (Lustre, NFS), output files are staged in the
+    # node's temporary directory and published at each year rollover and at
+    # close (output_staging_dir); a crash loses the rows since the last
+    # publish, which split_by_year=True bounds to one year.
     output_split_by_year = False
 
     # Set cycles to 0 to disable spin-up.
@@ -95,6 +100,7 @@ def main() -> None:
             variables=variables_to_save,
             workers=output_workers,
             split_by_year=output_split_by_year,
+            staging_dir=output_staging_dir(output_dir),
         ),
         block_size=BLOCK_SIZE,
         input_proxy=input_proxy,

@@ -12,6 +12,7 @@ import torch.distributed as dist
 from hydroforge.data import InputProxy
 from hydroforge.parallel import setup_distributed
 from hydroforge.data.datasets import NetCDFDataset
+from hydroforge.io.files import output_staging_dir
 from hydroforge.model import OutputConfig
 from torch.utils.data import DataLoader
 
@@ -108,6 +109,7 @@ def main() -> None:
             dir=output_dir,
             workers=output_workers,
             split_by_year=output_split_by_year,
+            staging_dir=output_staging_dir(output_dir),
             variables={
                 "mean": ["total_outflow"],
                 "last": ["river_depth"],

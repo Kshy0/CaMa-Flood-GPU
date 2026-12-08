@@ -226,7 +226,11 @@ class BaseModule(AbstractModule):
         output="disabled",
     )
     def flood_depth_table_soa(self) -> torch.Tensor:
-        return self.flood_depth_table.to(self.device).transpose(-2, -1).contiguous()
+        # The kernels read the owned catchments with a row stride of
+        # num_catchments; the input table of a split basin also stores the
+        # halo ghost rows after them, which stay out of this copy.
+        owned = self.flood_depth_table[..., : self.num_catchments, :]
+        return owned.to(self.device).transpose(-2, -1).contiguous()
 
     # --------------------------------------------------------------------- #
     # State variables (initialised to 0 where not supplied)

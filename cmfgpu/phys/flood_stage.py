@@ -34,9 +34,11 @@ def _depth_table(base) -> torch.Tensor:
     level-major copy is then read through a transposed view.
     """
     table = getattr(base, "flood_depth_table_soa", None)
-    if table is not None:
+    if table is not None and table.shape[-1] == base.river_storage.shape[-1]:
         return table.transpose(-2, -1)
-    return base.flood_depth_table
+    # A split basin's storage also holds halo ghost rows, which the
+    # owned-only level-major copy lacks; the input table has them.
+    return base.flood_depth_table.to(base.river_storage.device)
 
 
 def _stage_storage(value: torch.Tensor) -> torch.Tensor:
