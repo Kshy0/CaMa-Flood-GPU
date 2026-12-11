@@ -2,6 +2,8 @@
 
 **CaMa-Flood-GPU** is a GPU-accelerated re-implementation of the [CaMa-Flood](https://github.com/global-hydrodynamics/CaMa-Flood_v4) hydrodynamic model. Built on [PyTorch](https://github.com/pytorch/pytorch), it runs on NVIDIA, AMD, and Apple GPUs through CUDA/HIP, [Triton](https://github.com/openai/triton), and Metal backends. It supports global river simulations on Linux, Windows, and macOS, with multi-GPU execution where the platform and backend support it.
 
+Explore documentation, tutorials, and examples on the [CaMa-Flood-GPU website](https://kshy0.github.io/CaMa-Flood-GPU-Cookbook/), or try it directly in [Google Colab](https://colab.research.google.com/drive/1Tmgv8BsESLmPxMEHy3Uqnyo5BehNw9-L)!
+
 **Note:** This repository is under active development, and both the code structure and content are subject to significant changes at any time.
 
 **Runtime setup:** Install a GPU-enabled `torch` build for your platform and a compatible `triton` package when using the Triton backend. The model's GPU kernels compile when first used; no manual kernel build is needed. On macOS, the Metal backend uses PyTorch MPS and does not require Triton. 
